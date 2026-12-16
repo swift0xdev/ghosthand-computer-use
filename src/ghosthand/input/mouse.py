@@ -1,4 +1,4 @@
-"""Silky high-frequency Win32 SendInput mouse controller with minimum-jerk Bezier curves and smooth scroll."""
+﻿"""Silky high-frequency Win32 SendInput mouse controller with minimum-jerk Bezier curves and smooth scroll."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from ghosthand.types import Point, Rect
 from ghosthand.win32 import api
 from ghosthand.win32.dpi import ensure_dpi_awareness
 from ghosthand.win32.monitors import get_virtual_screen_rect
+from ghosthand.win32.timing import ensure_fine_timer, sleep_until
 
 MouseButton = Literal["left", "right", "middle", "x1", "x2"]
 
@@ -37,6 +38,16 @@ def _ease_out_cubic(t: float) -> float:
     t = max(0.0, min(1.0, t))
     inv = 1.0 - t
     return 1.0 - (inv * inv * inv)
+
+
+def _ease_out_quint(t: float) -> float:
+    """Trackpad-style inertial deceleration."""
+    t = max(0.0, min(1.0, t))
+    inv = 1.0 - t
+    return 1.0 - inv * inv * inv * inv * inv
+
+
+_FRAME_S = 1.0 / 144.0  # time-driven motion cadence (frame-rate independent, matches high-refresh displays)
 
 
 def _send_mouse_inputs(events: list[tuple[int, int, int, int]]) -> None:
@@ -135,8 +146,7 @@ class MouseController:
 
             # Adaptive silky duration: snappy on short moves (~90ms), fluid on long glides (~170-240ms)
             eff_ms = max(75, min(duration_ms, int(65 + dist * 0.14)))
-            # High-frequency ~90Hz steps for buttery visual smoothness
-            steps = max(8, min(36, round(eff_ms / 8.5)))
+            ensure_fine_timer()
             t_start = time.perf_counter()
             total_s = eff_ms / 1000.0
 
@@ -155,21 +165,29 @@ class MouseController:
                 | api.MOUSEEVENTF_MOVE
                 | api.MOUSEEVENTF_MOVE_NOCOALESCE
             )
-            for step in range(1, steps + 1):
-                frac = step / steps
-                s = _minimum_jerk_ease(frac)
+            # Time-driven playback: position is a pure function of elapsed time, so a late frame never
+            # stretches the glide or produces uneven jumps (zero visible stutter on busy systems).
+            last_px, last_py = start.x, start.y
+            frame_no = 0
+            while True:
+                frac = (time.perf_counter() - t_start) / total_s
+                done = frac >= 1.0
+                s = 1.0 if done else _minimum_jerk_ease(frac)
                 u = 1.0 - s
                 px = round((u**3) * start.x + 3 * (u**2) * s * cx1 + 3 * u * (s**2) * cx2 + (s**3) * x)
                 py = round((u**3) * start.y + 3 * (u**2) * s * cy1 + 3 * u * (s**2) * cy2 + (s**3) * y)
-                ax, ay = physical_to_sendinput_abs(px, py, vscreen)
-                _send_mouse_inputs([(ax, ay, 0, move_flags)])
-                if self._on_move:
-                    self._on_move(px, py)
-                if step < steps:
-                    target_t = t_start + total_s * frac
-                    rem = target_t - time.perf_counter()
-                    if rem > 0.001:
-                        time.sleep(rem)
+                if done:
+                    px, py = x, y
+                if px != last_px or py != last_py or done:
+                    ax, ay = physical_to_sendinput_abs(px, py, vscreen)
+                    _send_mouse_inputs([(ax, ay, 0, move_flags)])
+                    if self._on_move:
+                        self._on_move(px, py)
+                    last_px, last_py = px, py
+                if done:
+                    break
+                frame_no += 1
+                sleep_until(t_start + frame_no * _FRAME_S)
         finally:
             if self._on_motion_state:
                 self._on_motion_state(False)
@@ -248,7 +266,7 @@ class MouseController:
 
         total_y = int(delta_y * 120)
         total_x = int(delta_x * 120)
-        if not smooth or (abs(total_y) <= 60 and abs(total_x) <= 60) or duration_ms <= 0:
+        if not smooth or (abs(total_y) < 36 and abs(total_x) < 36) or duration_ms <= 0:
             events: list[tuple[int, int, int, int]] = []
             if total_y != 0:
                 events.append((0, 0, total_y & 0xFFFFFFFF, api.MOUSEEVENTF_WHEEL))
@@ -258,32 +276,37 @@ class MouseController:
                 _send_mouse_inputs(events)
             return
 
-        # High-frequency ~110Hz inertial smooth scroll with ease-out deceleration (trackpad-like glide)
+        # Time-driven 144 Hz inertial scroll (ease-out-quint, trackpad-like glide). Sub-notch deltas are
+        # accumulated and emitted as fine-grained wheel units so pages glide pixel-smooth instead of in 120-unit jumps.
         magnitude = max(abs(total_y), abs(total_x))
-        steps = max(10, min(28, round(magnitude / 32.0)))
-        eff_s = max(0.075, min(0.24, (duration_ms / 1000.0) * (0.95 + magnitude / 3200.0)))
+        notches = magnitude / 120.0
+        eff_s = max(0.09, min(0.46, (duration_ms / 1000.0) * 0.55 + 0.028 * notches))
+        ensure_fine_timer()
         t_start = time.perf_counter()
         sent_y = 0
         sent_x = 0
+        frame_no = 0
+        min_unit = 3  # smallest wheel increment emitted per frame
 
-        for step in range(1, steps + 1):
-            frac = step / steps
-            eased = _ease_out_cubic(frac)
-            target_y = round(total_y * eased) if step < steps else total_y
-            target_x = round(total_x * eased) if step < steps else total_x
+        while True:
+            frac = (time.perf_counter() - t_start) / eff_s
+            done = frac >= 1.0
+            eased = 1.0 if done else _ease_out_quint(frac)
+            target_y = total_y if done else round(total_y * eased)
+            target_x = total_x if done else round(total_x * eased)
             dy_step = target_y - sent_y
             dx_step = target_x - sent_x
-            sent_y = target_y
-            sent_x = target_x
 
             step_events: list[tuple[int, int, int, int]] = []
-            if dy_step != 0:
+            if dy_step != 0 and (done or abs(dy_step) >= min_unit):
                 step_events.append((0, 0, dy_step & 0xFFFFFFFF, api.MOUSEEVENTF_WHEEL))
-            if dx_step != 0:
+                sent_y = target_y
+            if dx_step != 0 and (done or abs(dx_step) >= min_unit):
                 step_events.append((0, 0, dx_step & 0xFFFFFFFF, api.MOUSEEVENTF_HWHEEL))
+                sent_x = target_x
             if step_events:
                 _send_mouse_inputs(step_events)
-            if step < steps:
-                rem = (t_start + eff_s * frac) - time.perf_counter()
-                if rem > 0.001:
-                    time.sleep(rem)
+            if done:
+                break
+            frame_no += 1
+            sleep_until(t_start + frame_no * _FRAME_S)

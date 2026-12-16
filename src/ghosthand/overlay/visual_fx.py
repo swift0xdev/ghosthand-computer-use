@@ -25,6 +25,7 @@ from ghosthand.types import Rect
 from ghosthand.win32 import api
 from ghosthand.win32.dpi import ensure_dpi_awareness, get_current_desktop_name
 from ghosthand.win32.monitors import get_primary_monitor, get_virtual_screen_rect
+from ghosthand.win32.timing import ensure_fine_timer, sleep_until
 
 VisualFXTheme = Literal["arctic_frost", "neon_cyan", "obsidian_pulse"]
 
@@ -1219,7 +1220,7 @@ class VisualFXOverlay:
         lock_human_input: bool = True,
         on_stop_requested: Callable[[str], None] | None = None,
         border_intensity: float = 1.0,
-        fps: int = 60,
+        fps: int = 120,
         idle_timeout_s: float = 18.0,
         skip_headless: bool = True,
     ) -> None:
@@ -1551,18 +1552,120 @@ class VisualFXOverlay:
             meta_font = _load_ui_font(round(10.8 * dpi_scale), weight="regular")
             badge_font = _load_ui_font(round(11.5 * dpi_scale), weight="semibold")
             target_font = _load_ui_font(round(10.0 * dpi_scale), weight="semibold")
-            frame_dt = 1.0 / self._fps
+            frame_dt = 1.0 / max(60, self._fps)
             t0 = time.perf_counter()
-            last_border_t = 0.0
-            last_pill_t = 0.0
-            last_pill_sig: tuple[str, bool, int] = ("", False, -1)
             fade_alpha = 0.0
             msg = api.MSG()
             pt_cur = api.POINT()
             last_cx, last_cy = -99999, -99999
+            ensure_fine_timer()
+            shared: dict[str, object] = {
+                "master_alpha": 1, "is_fading": True, "phase": 0.0, "palette": get_fx_palette(self._theme),
+                "status_text": "Active", "latency_ms": None, "locked_flash": 0.0, "pulse_boost": 0.0,
+                "cx": bounds.center_x, "cy": bounds.center_y,
+            }
+            decor_stop = threading.Event()
+
+            def _decor_worker() -> None:
+                """Render heavy decor (liquid aurora borders + Dynamic Island) off the cursor thread, cached & staggered."""
+                strips: list[tuple[str, _LayeredSurface | None]] = [
+                    ("top", top_surf), ("left", left_surf), ("bottom", bottom_surf), ("right", right_surf),
+                ]
+                strip_img: dict[str, Image.Image] = {}
+                strip_t: dict[str, float] = {}
+                strip_alpha: dict[str, int] = {}
+                rr = 0
+                pill_img_c: Image.Image | None = None
+                pill_sig_c: tuple[str, bool, int, int] | None = None
+                pill_alpha_c = -1
+                pill_t = 0.0
+                while not decor_stop.is_set():
+                    tick = time.perf_counter()
+                    try:
+                        s = dict(shared)
+                        ma = int(s["master_alpha"])  # type: ignore[call-overload]
+                        pal = s["palette"]
+                        ph = float(s["phase"])  # type: ignore[arg-type]
+                        cxx, cyy = int(s["cx"]), int(s["cy"])  # type: ignore[call-overload]
+                        # --- Dynamic Island: re-render only on state change or slow pulse tick (<=8 FPS), re-present on fades ---
+                        if pill_surf is not None and pill_surf.is_valid:
+                            sr_prev = self._stop_button_screen_rect
+                            hovered = self._input_shield.is_stop_hovered or (
+                                sr_prev is not None
+                                and (sr_prev.left - 6) <= cxx <= (sr_prev.right + 6)
+                                and (sr_prev.top - 6) <= cyy <= (sr_prev.bottom + 6)
+                            )
+                            lat = s["latency_ms"]
+                            lf = float(s["locked_flash"])  # type: ignore[arg-type]
+                            sig = (str(s["status_text"]), hovered, round(float(lat or 0.0)), round(lf * 10))  # type: ignore[arg-type]
+                            if pill_img_c is None or sig != pill_sig_c or (tick - pill_t) >= 0.125:
+                                pill_t = tick
+                                pill_sig_c = sig
+                                pill_img_c, stop_local = render_dynamic_island_hud(
+                                    status_text=str(s["status_text"]),
+                                    phase=ph,
+                                    palette=pal,  # type: ignore[arg-type]
+                                    dpi_scale=dpi_scale,
+                                    latency_ms=lat,  # type: ignore[arg-type]
+                                    stop_hovered=hovered,
+                                    locked_flash=lf,
+                                    input_locked=self._lock_human_input and self._input_shield.is_running,
+                                    font_brand=brand_font,
+                                    font_status=status_font,
+                                    font_meta=meta_font,
+                                )
+                                pill_alpha_c = -1
+                                px0 = bounds.left + (bounds.width - pill_img_c.width) // 2
+                                py0 = bounds.top + round(2 * dpi_scale)
+                                stop_screen = Rect(
+                                    left=px0 + stop_local.left, top=py0 + stop_local.top,
+                                    right=px0 + stop_local.right, bottom=py0 + stop_local.bottom,
+                                )
+                                self._stop_button_screen_rect = stop_screen
+                                self._input_shield.set_stop_rect(stop_screen)
+                            if pill_img_c is not None and pill_alpha_c != ma:
+                                pill_alpha_c = ma
+                                pill_surf.present(
+                                    pill_img_c,
+                                    x=bounds.left + (bounds.width - pill_img_c.width) // 2,
+                                    y=bounds.top + round(2 * dpi_scale),
+                                    master_alpha=ma,
+                                )
+                        # --- Borders: one strip rendered per tick (staggered ~20 FPS/strip), cached re-present on fades ---
+                        if self._show_border_aura:
+                            name, surf = strips[rr % 4]
+                            rr += 1
+                            if surf is not None and surf.is_valid:
+                                if name not in strip_img or (tick - strip_t.get(name, 0.0)) >= 0.055:
+                                    strip_t[name] = tick
+                                    strip_img[name] = render_frost_border_strip(
+                                        name,  # type: ignore[arg-type]
+                                        surf.width, surf.height,
+                                        phase=ph, palette=pal,  # type: ignore[arg-type]
+                                        dpi_scale=dpi_scale,
+                                        intensity=self._border_intensity,
+                                        pulse_boost=float(s["pulse_boost"]),  # type: ignore[arg-type]
+                                    )
+                                    strip_alpha[name] = -1
+                                if strip_alpha.get(name) != ma:
+                                    strip_alpha[name] = ma
+                                    surf.present(strip_img[name], master_alpha=ma)
+                            # Fade steps: keep the other strips' alpha in sync
+                            if bool(s["is_fading"]):
+                                for n2, s2 in strips:
+                                    if s2 is not None and s2.is_valid and n2 in strip_img and strip_alpha.get(n2) != ma:
+                                        strip_alpha[n2] = ma
+                                        s2.present(strip_img[n2], master_alpha=ma)
+                    except Exception:
+                        pass
+                    sleep_until(tick + 0.0135)
+
+            decor_thread = threading.Thread(target=_decor_worker, name="ghosthand-fx-decor", daemon=True)
+            decor_thread.start()
+            next_frame_t = time.perf_counter()
+            last_loop_t = next_frame_t
 
             while not self._stop.is_set():
-                loop_start = time.perf_counter()
                 while api.user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, api.PM_REMOVE):
                     api.user32.TranslateMessage(ctypes.byref(msg))
                     api.user32.DispatchMessageW(ctypes.byref(msg))
@@ -1586,12 +1689,14 @@ class VisualFXOverlay:
                     pulse_boost = max(0.0, 1.0 - pulse_age / 0.45) if 0.0 <= pulse_age <= 0.45 else 0.0
                     want_visible = self._pinned or self._active_ops > 0 or now <= self._active_until
 
-                # Smooth crystallize fade-in (200ms) and graceful fade-out (450ms)
+                # Smooth crystallize fade-in (200ms) and graceful fade-out (450ms) using real elapsed time
+                dt_real = max(0.001, min(0.1, now - last_loop_t))
+                last_loop_t = now
                 prev_fade = fade_alpha
                 if want_visible:
-                    fade_alpha = min(1.0, fade_alpha + frame_dt / 0.20)
+                    fade_alpha = min(1.0, fade_alpha + dt_real / 0.20)
                 else:
-                    fade_alpha = max(0.0, fade_alpha - frame_dt / 0.45)
+                    fade_alpha = max(0.0, fade_alpha - dt_real / 0.45)
                     if fade_alpha <= 0.001:
                         break
                 master_alpha = max(1, min(255, round(fade_alpha * 255)))
@@ -1601,43 +1706,6 @@ class VisualFXOverlay:
                     cx, cy = int(pt_cur.x), int(pt_cur.y)
                 else:
                     cx, cy = bounds.center_x, bounds.center_y
-
-                # 1. Update 4x-SSAA Dynamic Island HUD + clickable Stop pill (instant on hover/state change, ~21 FPS steady)
-                if pill_surf is not None:
-                    sr_prev = self._stop_button_screen_rect
-                    stop_hovered = self._input_shield.is_stop_hovered or (
-                        sr_prev is not None
-                        and (sr_prev.left - 6) <= cx <= (sr_prev.right + 6)
-                        and (sr_prev.top - 6) <= cy <= (sr_prev.bottom + 6)
-                    )
-                    pill_sig = (status_text, stop_hovered, round(latency_ms or 0.0))
-                    if is_fading or locked_flash > 0.0 or pill_sig != last_pill_sig or (now - last_pill_t) >= 0.048:
-                        last_pill_t = now
-                        last_pill_sig = pill_sig
-                        pill_img, stop_local = render_dynamic_island_hud(
-                            status_text=status_text,
-                            phase=phase,
-                            palette=palette,
-                            dpi_scale=dpi_scale,
-                            latency_ms=latency_ms,
-                            stop_hovered=stop_hovered,
-                            locked_flash=locked_flash,
-                            input_locked=self._lock_human_input and self._input_shield.is_running,
-                            font_brand=brand_font,
-                            font_status=status_font,
-                            font_meta=meta_font,
-                        )
-                        pill_x = bounds.left + (bounds.width - pill_img.width) // 2
-                        pill_y = bounds.top + round(2 * dpi_scale)
-                        pill_surf.present(pill_img, x=pill_x, y=pill_y, master_alpha=master_alpha)
-                        stop_screen = Rect(
-                            left=pill_x + stop_local.left,
-                            top=pill_y + stop_local.top,
-                            right=pill_x + stop_local.right,
-                            bottom=pill_y + stop_local.bottom,
-                        )
-                        self._stop_button_screen_rect = stop_screen
-                        self._input_shield.set_stop_rect(stop_screen)
 
                 # 2. Update cursor aura + comet trail + click ripples + keycap toast at full 60 FPS
                 if cursor_surf is not None and cursor_surf.is_valid:
@@ -1699,72 +1767,24 @@ class VisualFXOverlay:
                     else:
                         target_surf.set_visible(False)
 
-                # 4. Update seamless liquid Arctic Frost aurora borders (~40 FPS steady, 60 FPS during fade/pulse)
-                if self._show_border_aura and (is_fading or pulse_boost > 0.05 or (now - last_border_t) >= 0.025):
-                    last_border_t = now
-                    if top_surf and top_surf.is_valid:
-                        top_surf.present(
-                            render_frost_border_strip(
-                                "top",
-                                top_surf.width,
-                                top_surf.height,
-                                phase=phase,
-                                palette=palette,
-                                status_text=None,
-                                dpi_scale=dpi_scale,
-                                intensity=self._border_intensity,
-                                pulse_boost=pulse_boost,
-                            ),
-                            master_alpha=master_alpha,
-                        )
-                    if bottom_surf and bottom_surf.is_valid:
-                        bottom_surf.present(
-                            render_frost_border_strip(
-                                "bottom",
-                                bottom_surf.width,
-                                bottom_surf.height,
-                                phase=phase,
-                                palette=palette,
-                                dpi_scale=dpi_scale,
-                                intensity=self._border_intensity,
-                                pulse_boost=pulse_boost,
-                            ),
-                            master_alpha=master_alpha,
-                        )
-                    if left_surf and left_surf.is_valid:
-                        left_surf.present(
-                            render_frost_border_strip(
-                                "left",
-                                left_surf.width,
-                                left_surf.height,
-                                phase=phase,
-                                palette=palette,
-                                dpi_scale=dpi_scale,
-                                intensity=self._border_intensity,
-                                pulse_boost=pulse_boost,
-                            ),
-                            master_alpha=master_alpha,
-                        )
-                    if right_surf and right_surf.is_valid:
-                        right_surf.present(
-                            render_frost_border_strip(
-                                "right",
-                                right_surf.width,
-                                right_surf.height,
-                                phase=phase,
-                                palette=palette,
-                                dpi_scale=dpi_scale,
-                                intensity=self._border_intensity,
-                                pulse_boost=pulse_boost,
-                            ),
-                            master_alpha=master_alpha,
-                        )
+                # 4. Borders + Dynamic Island are rendered off-thread (decor worker) so the cursor loop never stalls
+                shared.update(
+                    master_alpha=master_alpha, is_fading=is_fading, phase=phase, palette=palette,
+                    status_text=status_text, latency_ms=latency_ms, locked_flash=locked_flash,
+                    pulse_boost=pulse_boost, cx=cx, cy=cy,
+                )
 
-                sleep_for = frame_dt - (time.perf_counter() - loop_start)
-                if sleep_for > 0.001:
-                    time.sleep(sleep_for)
+                next_frame_t += frame_dt
+                if next_frame_t < time.perf_counter() - frame_dt:
+                    next_frame_t = time.perf_counter()  # fell behind: resync instead of bursting
+                sleep_until(next_frame_t)
         finally:
             # Always release human input shield & restore native OS cursors first!
+            try:
+                decor_stop.set()
+                decor_thread.join(timeout=0.5)
+            except NameError:
+                pass
             self._input_shield.stop()
             self._cursor_hider.restore()
             self._stop_button_screen_rect = None
