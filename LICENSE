@@ -1,21 +1,44 @@
-MIT License
+GhostHand Source-Available License v1.0 (Non-Compete)
 
-Copyright (c) 2026 GhostHand Contributors
+Copyright (c) 2026 swift.dev (https://github.com/swift0xdev)
+All Rights Reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+1. GRANT OF PERSONAL & INTERNAL USE
+You are granted a free, non-exclusive, revocable license to download, install,
+and run GhostHand ("the Software") on Windows systems for personal, educational,
+or internal development workflows, and to submit pull requests to the official
+repository (https://github.com/swift0xdev/ghosthand-computer-use).
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+2. STRICT RESTRICTIONS (NO COMPETING USE, NO REBRANDING, NO REDISTRIBUTION)
+Unless you obtain prior explicit written permission from the Copyright Holder
+(swift.dev / swift0xdev), you may NOT:
+  (a) Copy, extract, adapt, or incorporate any portion of the Software's source
+      code, architecture, Win32/UIA/VisualFX engine, or bundled skills into
+      another open-source, source-available, or commercial project;
+  (b) Publish, redistribute, mirror, fork-and-republish, or rebrand the
+      Software (in whole or in part) under another name, repository, package,
+      or distribution channel;
+  (c) Use the Software or any derivative work to build, offer, host, or
+      distribute any competing computer-use agent, MCP server, desktop
+      automation tool, SaaS, API, or commercial product;
+  (d) Remove, obscure, or alter any copyright, attribution, or license notices.
 
+3. CONTRIBUTIONS
+Any pull request or contribution submitted to the official repository is
+licensed to the Copyright Holder with full rights to use, modify, and
+distribute under this License or any future license chosen by the Copyright
+Holder.
+
+4. TERMINATION
+Any violation of Section 2 automatically and immediately terminates all rights
+granted to you under this License.
+
+5. NO WARRANTY
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING
+FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE.
+
+For commercial licensing or written permissions, contact:
+https://github.com/swift0xdev

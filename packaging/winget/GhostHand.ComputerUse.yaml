@@ -2,7 +2,7 @@ PackageIdentifier: GhostHand.ComputerUse
 PackageVersion: 0.9.0
 PackageName: GhostHand Computer Use
 Publisher: swift.dev (GhostHand Contributors)
-License: MIT
+License: Source-Available (Non-Compete)
 ShortDescription: Native Windows 10 & 11 Computer-Use MCP server with COM UI Automation, 60 FPS Arctic Frost VisualFX HUD, WinRT OCR, Set-of-Mark vision, Chrome CDP, and 4 bundled Agent Skills.
 Moniker: ghosthand
 Tags:

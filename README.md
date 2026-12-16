@@ -16,7 +16,7 @@ Native Win32 & COM `IUIAutomation` at **3 ms**. **60 FPS** Arctic Frost overlay 
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-050811?style=flat-square&labelColor=050811&color=0C76E0)](docs/tools-reference.md)
 [![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-050811?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
 [![Eval 20/20](https://img.shields.io/badge/Eval-20%2F20%20PASS-050811?style=flat-square&color=10B981)](#benchmarks)
-[![MIT](https://img.shields.io/badge/License-MIT-050811?style=flat-square&color=334155)](LICENSE)
+[![License](https://img.shields.io/badge/License-Source--Available-050811?style=flat-square&color=EF4444)](LICENSE)
 
 [Agent Auto-Setup (`AGENTS.md`)](AGENTS.md) &nbsp;·&nbsp; [Manual & CLI Guide](docs/HOW_TO_USE.md) &nbsp;·&nbsp; [44 MCP Tools](docs/tools-reference.md) &nbsp;·&nbsp; [Security](SECURITY.md) &nbsp;·&nbsp; [Audit](AUDIT.md)
 
@@ -152,4 +152,4 @@ uv run pytest -v
 uv run ghosthand eval --markdown
 ```
 
-MIT License — [`LICENSE`](LICENSE).
+**GhostHand Source-Available License v1.0 (Non-Compete)** — Free to use; no unauthorized redistribution, rebranding, or competing forks. See [`LICENSE`](LICENSE).
