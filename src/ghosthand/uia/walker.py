@@ -16,6 +16,7 @@ from ghosthand.uia.com import (
     UIA_RANGE_VALUE_VALUE_PROPERTY_ID,
     UIA_RUNTIME_ID_PROPERTY_ID,
     UIA_SCROLL_PATTERN_ID,
+    UIA_SELECTION_ITEM_IS_SELECTED_PROPERTY_ID,
     UIA_SELECTION_ITEM_PATTERN_ID,
     UIA_TEXT_PATTERN_ID,
     UIA_TOGGLE_PATTERN_ID,
@@ -47,6 +48,7 @@ class RawUIANode:
     hwnd: int
     runtime_id: tuple[int, ...]
     is_password: bool = False
+    is_selected: bool = False
 
 
 _PATTERN_CHECKS: tuple[tuple[int, str], ...] = (
@@ -216,6 +218,13 @@ def walk_uia_tree(
                 is_password = bool(el.CachedIsPassword)
             except Exception:
                 is_password = False
+            is_selected = False
+            try:
+                sel_val = el.GetCachedPropertyValue(UIA_SELECTION_ITEM_IS_SELECTED_PROPERTY_ID)
+                if isinstance(sel_val, bool):
+                    is_selected = sel_val
+            except Exception:
+                is_selected = False
             try:
                 el_hwnd = int(el.CachedNativeWindowHandle or 0)
             except Exception:
@@ -244,6 +253,7 @@ def walk_uia_tree(
                     hwnd=el_hwnd,
                     runtime_id=runtime_id,
                     is_password=is_password,
+                    is_selected=is_selected,
                 )
             )
 

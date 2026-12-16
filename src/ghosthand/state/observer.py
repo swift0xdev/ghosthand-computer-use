@@ -60,10 +60,17 @@ class DesktopObserver:
         self._ocr = ocr_engine
         self._vdb = virtual_desktop
         self._events = event_monitor
-        self._uia_cache_key: tuple[int, int, bool] | None = None
+        self._uia_cache_key: tuple[int, int, bool, str] | None = None
         self._uia_cache_ev_ts: int = -1
         self._uia_cache_perf_ts: float = 0.0
         self._uia_cache_nodes: list = []
+
+    def invalidate_uia_cache(self) -> None:
+        """Drop cached raw UIA nodes so the next observe reflects post-action DOM/scroll changes."""
+        self._uia_cache_key = None
+        self._uia_cache_ev_ts = -1
+        self._uia_cache_perf_ts = 0.0
+        self._uia_cache_nodes = []
 
     def observe(
         self,
@@ -100,7 +107,8 @@ class DesktopObserver:
         # Run COM UIA walk (on dedicated STA thread) and Screen Capture in parallel
         effective_depth = max_depth or min(self._cfg.uia.max_depth, app_adapter.recommended_max_depth)
         effective_hwnd = hwnd or (target_win.hwnd if target_win is not None else 0)
-        cache_key = (effective_hwnd, effective_depth, self._cfg.uia.include_offscreen)
+        target_title = target_win.title if target_win is not None else ""
+        cache_key = (effective_hwnd, effective_depth, self._cfg.uia.include_offscreen, target_title)
 
         def _event_ts() -> int:
             if self._events is None or not self._events.is_running:
@@ -135,7 +143,32 @@ class DesktopObserver:
                 include_offscreen=self._cfg.uia.include_offscreen,
                 com_timeout_s=self._cfg.uia.com_call_timeout_s,
             )
-            if effective_hwnd > 0 and ev_before >= 0:
+            # Chromium lazily initializes its UIA Document subtree right after navigation/new tab.
+            # If a real browser Window returned chrome nodes but 0 Document nodes, retry once after a brief settle.
+            is_chromium_missing_doc = (
+                app_adapter.family == "chromium"
+                and target_win is not None
+                and not target_win.is_minimized
+                and bool(target_title.strip())
+                and len(nodes) >= 2
+                and nodes[0].control_type == "Window"
+                and not any(n.control_type == "Document" for n in nodes)
+            )
+            if is_chromium_missing_doc:
+                time.sleep(0.30)
+                retry_nodes = walk_uia_tree(
+                    hwnd=hwnd,
+                    max_depth=effective_depth,
+                    max_nodes=self._cfg.uia.max_nodes,
+                    walk_timeout_ms=self._cfg.uia.walk_timeout_ms,
+                    include_offscreen=self._cfg.uia.include_offscreen,
+                    com_timeout_s=self._cfg.uia.com_call_timeout_s,
+                )
+                if len(retry_nodes) >= len(nodes):
+                    nodes = retry_nodes
+                is_chromium_missing_doc = not any(n.control_type == "Document" for n in nodes)
+
+            if effective_hwnd > 0 and ev_before >= 0 and not is_chromium_missing_doc:
                 self._uia_cache_key = cache_key
                 self._uia_cache_ev_ts = ev_before
                 self._uia_cache_perf_ts = time.perf_counter()

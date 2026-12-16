@@ -117,11 +117,38 @@ def detect_raw_media_stream(
     return None
 
 
+_BROWSER_SUFFIX_RE = re.compile(
+    r"\s*[-–—]\s*(?:Brave|Google Chrome|Microsoft\s*Edge|Mozilla Firefox|Vivaldi|Opera)\s*$",
+    re.IGNORECASE,
+)
+
+
+def detect_modal_dialog(fg_window: Any | None, elements: Sequence[UIElement] = ()) -> bool:
+    """Detect whether the active foreground surface is a modal Win32/WinUI dialog popup."""
+    cls = str(getattr(fg_window, "class_name", "") or "").strip()
+    if cls == "#32770":
+        return True
+    for el in elements[:25]:
+        if el.class_name in ("#32770", "ContentDialog", "Popup") and el.control_type in ("Window", "Dialog", "Pane"):
+            return True
+        if el.control_type == "Dialog":
+            return True
+    return False
+
+
 def extract_browser_tabs(raw_nodes: Sequence[RawUIANode]) -> list[dict[str, Any]]:
-    """Extract lightweight top-bar browser TabItem titles (excluding in-page ARIA Document tabs)."""
+    """Extract lightweight top-bar browser TabItem titles (excluding in-page ARIA Document tabs).
+
+    Marks the active tab using SelectionItemPattern.IsSelected (and HasKeyboardFocus), with a
+    secondary fallback matching the root browser Window title when Chromium omits IsSelected.
+    """
     in_doc: set[int] = set()
     tabs: list[dict[str, Any]] = []
     seen: set[str] = set()
+    root_title = ""
+    if raw_nodes:
+        root_title = _BROWSER_SUFFIX_RE.sub("", raw_nodes[0].name.strip()).strip().lower()
+
     for node in raw_nodes:
         if node.control_type == "Document" or (node.parent_raw_id is not None and node.parent_raw_id in in_doc):
             in_doc.add(node.raw_id)
@@ -131,12 +158,24 @@ def extract_browser_tabs(raw_nodes: Sequence[RawUIANode]) -> list[dict[str, Any]
             if not clean_title or clean_title in seen:
                 continue
             seen.add(clean_title)
+            is_selected = bool(node.is_selected)
+            is_active = bool(is_selected or node.is_focused)
             tabs.append(
                 {
                     "title": clean_title[:140],
-                    "is_focused": node.is_focused,
+                    "is_active": is_active,
+                    "is_selected": is_selected,
+                    "is_focused": bool(node.is_focused),
                 }
             )
+
+    # Secondary fallback: if no TabItem reported IsSelected/HasKeyboardFocus, match root Window title
+    if tabs and root_title and not any(t["is_active"] for t in tabs):
+        for tab in tabs:
+            low_t = str(tab["title"]).lower()
+            if low_t == root_title or root_title.startswith(low_t) or low_t.startswith(root_title):
+                tab["is_active"] = True
+                break
     return tabs
 
 
@@ -188,6 +227,7 @@ def prune_uia_nodes(
     kept: list[UIElement] = []
     seen_signatures: set[tuple[str, str, int, int, int, int]] = set()
     in_document_ids: set[int] = set()
+    has_document = any(n.control_type == "Document" for n in raw_nodes)
     is_file_dialog = bool(raw_nodes and raw_nodes[0].class_name == "#32770")
     items_view_ids: set[int] = set()
     items_view_kept_children = 0
@@ -201,6 +241,11 @@ def prune_uia_nodes(
         in_doc = node.parent_raw_id is not None and node.parent_raw_id in in_document_ids
         if node.control_type == "Document" or in_doc:
             in_document_ids.add(node.raw_id)
+
+        # Strict browser content_only mode: once a web Document exists, prune ALL non-root browser chrome
+        # siblings outside the Document subtree (window buttons, Brave Shields, extensions, bookmark bar)
+        if content_only and has_document and node.depth > 0 and node.raw_id not in in_document_ids:
+            continue
 
         # Compact #32770 Open/Save File Dialogs: collapse noisy Items View file rows/columns
         # so Save/Cancel/File name controls stay compact and never overflow to output.txt

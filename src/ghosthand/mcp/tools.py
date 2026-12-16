@@ -48,7 +48,7 @@ from ghosthand.types import (
 )
 from ghosthand.uia.adapters import detect_app_family
 from ghosthand.uia.patterns import execute_element_pattern, read_element_text_pattern
-from ghosthand.uia.pruner import detect_raw_media_stream
+from ghosthand.uia.pruner import detect_modal_dialog, detect_raw_media_stream
 from ghosthand.uia.search import find_matching_elements
 from ghosthand.vision import find_template_matches, render_zoom_crop
 from ghosthand.workflows import WorkflowEngine, WorkflowStep
@@ -317,6 +317,8 @@ def _guarded_execute(
             rt.visual_fx.begin_activity(action_name.replace("_", " ").title())
             fx_activated = True
         res = fn()
+        if kind in ("act", "window", "background", "app_driver", "workflow") and not rt.config.policy.dry_run:
+            rt.observer.invalidate_uia_cache()
         if kind in ("act", "app_driver") and not rt.config.policy.dry_run:
             target_pt = getattr(res, "coordinates_physical", None) if hasattr(res, "coordinates_physical") else None
             rt.guardian.mark_agent_action(target_pt)
@@ -431,6 +433,8 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
             }
             if snap.browser_tabs:
                 header["browser_tabs"] = list(snap.browser_tabs)
+            if detect_modal_dialog(snap.foreground_window, snap.elements):
+                header["is_modal_dialog"] = True
             if media_warn:
                 header["raw_media_stream_detected"] = True
                 header["warnings"] = [media_warn]
@@ -958,6 +962,24 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
             if target_el is not None:
                 rt.visual_fx.highlight_target(target_el.bounds, label=target_el.name or "Scroll Area")
 
+            # Capture a lightweight visual ROI baseline before scrolling so Chromium compositor scrolls
+            # (which emit zero WinEvents) still report verified_change=True accurately.
+            fg_win = get_foreground_window_info()
+            roi: Rect | None = None
+            if rt.config.input.verify_after_action:
+                cx = phys.x if phys is not None else (fg_win.bounds.center_x if fg_win is not None else 640)
+                cy = phys.y if phys is not None else (fg_win.bounds.center_y if fg_win is not None else 400)
+                roi = Rect(left=max(0, cx - 180), top=max(0, cy - 130), right=cx + 180, bottom=cy + 130)
+                if fg_win is not None and not fg_win.bounds.is_empty():
+                    clipped = roi.intersection(fg_win.bounds)
+                    if clipped is not None and clipped.width >= 32 and clipped.height >= 32:
+                        roi = clipped
+            base_img, base_ts = (
+                rt.verifier.capture_baseline(roi)
+                if rt.config.input.verify_after_action
+                else (None, int(time.time() * 1000))
+            )
+
             with rt.input_lock.acquire("scroll"):
                 rt.mouse.scroll(
                     x=phys.x if phys else None,
@@ -967,12 +989,32 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                     smooth=rt.config.input.smooth_scroll,
                 )
 
+            verified_change = False
+            visual_ratio = 0.0
+            events_observed = 0
+            if rt.config.input.verify_after_action:
+                # Brief settle for Chromium smooth-scroll compositor frame
+                time.sleep(0.11)
+                outcome = rt.verifier.verify_after_action(
+                    baseline_image=base_img,
+                    baseline_ts_ms=base_ts,
+                    region=roi,
+                    idle_wait_ms=min(45, rt.config.input.idle_wait_ms),
+                    timeout_ms=min(220, rt.config.input.change_timeout_ms),
+                )
+                verified_change = outcome.changed
+                visual_ratio = outcome.visual_change_ratio
+                events_observed = outcome.events_observed
+
             return ActionResult(
                 ok=True,
                 action="scroll",
                 method="sendinput.wheel",
                 target_element_id=target_el.element_id if target_el else None,
                 coordinates_physical=phys,
+                verified_change=verified_change,
+                visual_change_ratio=visual_ratio,
+                events_observed=events_observed,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Scrolled {eff_dir} by {eff_amt} detents",
             )
@@ -2345,6 +2387,7 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
             prev_step_clicked = False
             pending_settle_s = 0.0
             did_navigate_or_tab = False
+            did_scroll = False
             with rt.input_lock.acquire("act_batch"):
                 for idx, step in enumerate(steps):
                     rt.killswitch.assert_clear()
@@ -2448,6 +2491,7 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                                 delta_x=dx_s,
                                 smooth=rt.config.input.smooth_scroll,
                             )
+                            did_scroll = True
                         prev_step_clicked = False
                         executed.append({"index": idx, "op": "scroll", "delta_y": dy_s, "delta_x": dx_s})
                     elif op == "type_text":
@@ -2596,8 +2640,10 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                     else:
                         raise GhostHandError(f"Unsupported act_batch op: '{op}'", code="invalid_step")
 
-            if reobserve and did_navigate_or_tab and not rt.config.policy.dry_run:
-                time.sleep(0.22)
+            if not rt.config.policy.dry_run:
+                rt.observer.invalidate_uia_cache()
+            if reobserve and (did_navigate_or_tab or did_scroll) and not rt.config.policy.dry_run:
+                time.sleep(0.24)
 
             after_snap = (
                 rt.observer.observe(
@@ -2617,6 +2663,8 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
             diff_summary = None
             diff_details: dict[str, Any] = {"executed_steps": executed}
             if after_snap is not None:
+                diff_details["coord_space"] = "normalized_0_1000"
+                diff_details["reference_bounds"] = after_snap.reference_bounds.model_dump()
                 diff_details["foreground_window"] = (
                     {
                         "hwnd": after_snap.foreground_window.hwnd,
@@ -2632,6 +2680,8 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                 diff_details["cdp_available"] = after_snap.cdp_available
                 if after_snap.browser_tabs:
                     diff_details["browser_tabs"] = list(after_snap.browser_tabs)
+                if detect_modal_dialog(after_snap.foreground_window, after_snap.elements):
+                    diff_details["is_modal_dialog"] = True
                 batch_media_warn = detect_raw_media_stream(after_snap.foreground_window, after_snap)
                 if batch_media_warn:
                     diff_details["raw_media_stream_detected"] = True

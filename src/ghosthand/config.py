@@ -54,7 +54,7 @@ class VisualFXConfig(BaseModel):
     hide_system_cursor: bool = True
     lock_human_input: bool = True
     border_intensity: float = Field(default=1.0, ge=0.3, le=1.6)
-    fps: int = Field(default=60, ge=20, le=90)
+    fps: int = Field(default=120, ge=20, le=144)
     idle_timeout_s: float = Field(default=18.0, ge=0.5, le=120.0)
 
 
