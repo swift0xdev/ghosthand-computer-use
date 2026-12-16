@@ -60,6 +60,61 @@ def is_node_interactive(node: RawUIANode) -> bool:
 
 
 _MEM_SUFFIX_RE = re.compile(r"\s*-\s*(?:High\s+)?[Mm]emory\s+usage\s*-\s*[\d.]+\s*[KMG]B\s*$")
+_MEDIA_STREAM_URL_RE = re.compile(
+    r"(?:googlevideo\.com|videoplayback(?:\b|[/?&#_-])|\.m3u8\b|manifest\.googlevideo)",
+    re.IGNORECASE,
+)
+_BROWSER_PROC_NAMES = frozenset({"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "vivaldi.exe", "opera.exe"})
+
+
+def detect_raw_media_stream(
+    fg_window: Any | None,
+    snap: Any | None = None,
+) -> str | None:
+    """Detect when the active browser tab is a raw media playback stream (e.g. googlevideo videoplayback)."""
+    proc = str(getattr(fg_window, "process_name", "") or "").lower().strip()
+    if proc and proc not in _BROWSER_PROC_NAMES:
+        return None
+
+    candidates: list[str] = []
+    title = str(getattr(fg_window, "title", "") or "").strip()
+    if title:
+        candidates.append(title)
+
+    if snap is not None:
+        snap_fg = getattr(snap, "foreground_window", None)
+        same_win = (
+            fg_window is None
+            or snap_fg is None
+            or getattr(snap_fg, "hwnd", 0) == getattr(fg_window, "hwnd", -1)
+        )
+        if same_win:
+            snap_title = getattr(snap_fg, "title", None) if snap_fg is not None else None
+            if snap_title:
+                candidates.append(str(snap_title))
+            for tab in getattr(snap, "browser_tabs", ()) or ():
+                if isinstance(tab, dict) and tab.get("is_focused") and tab.get("title"):
+                    candidates.append(str(tab["title"]))
+            for el in getattr(snap, "elements", ()) or ():
+                ct = getattr(el, "control_type", None)
+                if ct in ("Document", "Edit", "ComboBox", "Pane", "Window"):
+                    el_name = getattr(el, "name", None)
+                    if el_name:
+                        candidates.append(str(el_name))
+                    el_val = getattr(el, "value", None)
+                    if el_val:
+                        candidates.append(str(el_val))
+
+    for text in candidates:
+        m = _MEDIA_STREAM_URL_RE.search(text)
+        if m:
+            matched = m.group(0)
+            return (
+                f"Active browser document is a raw media stream ('{matched}'). "
+                "Pressing Ctrl+S on a videoplayback tab typically stalls or saves a truncated streaming buffer chunk. "
+                "Close this tab and use a direct download link or yt-dlp instead."
+            )
+    return None
 
 
 def extract_browser_tabs(raw_nodes: Sequence[RawUIANode]) -> list[dict[str, Any]]:

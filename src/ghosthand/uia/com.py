@@ -12,6 +12,8 @@ import comtypes
 import comtypes.client
 
 from ghosthand.errors import UIAError
+from ghosthand.win32 import api
+from ghosthand.win32.dpi import ensure_dpi_awareness
 
 T = TypeVar("T")
 
@@ -103,6 +105,14 @@ class UIAComWorker:
         self._ready.wait(timeout=5.0)
 
     def _worker_main(self) -> None:
+        # Ensure Per-Monitor V2 DPI awareness on both process and STA thread BEFORE initializing COM UIA
+        # so CachedBoundingRectangle always returns physical desktop pixels on 125%/150%/200% displays.
+        ensure_dpi_awareness()
+        try:
+            if hasattr(api.user32, "SetThreadDpiAwarenessContext"):
+                api.user32.SetThreadDpiAwarenessContext(api.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+        except Exception:
+            pass
         comtypes.CoInitialize()
         uia_mod: Any = None
         uia: Any = None

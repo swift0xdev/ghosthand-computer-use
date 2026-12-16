@@ -64,6 +64,9 @@ WDA_EXCLUDEFROMCAPTURE = 0x00000011
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
 WM_QUIT = 0x0012
+WM_SYSCOMMAND = 0x0112
+SC_MAXIMIZE = 0xF030
+SC_RESTORE = 0xF120
 UOI_NAME = 2
 WM_HOTKEY = 0x0312
 WM_PAINT = 0x000F
@@ -400,6 +403,9 @@ WINEVENT_PROC = ctypes.WINFUNCTYPE(
 if hasattr(user32, "SetProcessDpiAwarenessContext"):
     user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
     user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+if hasattr(user32, "SetThreadDpiAwarenessContext"):
+    user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
 if hasattr(user32, "GetDpiForWindow"):
     user32.GetDpiForWindow.argtypes = [wintypes.HWND]
     user32.GetDpiForWindow.restype = wintypes.UINT

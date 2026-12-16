@@ -139,6 +139,7 @@ def walk_uia_tree(
     max_nodes: int = 1500,
     walk_timeout_ms: int = 1500,
     include_offscreen: bool = False,
+    skip_document_children: bool = False,
     worker: UIAComWorker | None = None,
     com_timeout_s: float = 8.0,
 ) -> list[RawUIANode]:
@@ -247,6 +248,8 @@ def walk_uia_tree(
             )
 
             if depth >= max_depth:
+                continue
+            if skip_document_children and control_type == "Document":
                 continue
 
             children: list[Any] = []

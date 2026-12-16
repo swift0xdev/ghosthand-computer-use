@@ -287,7 +287,8 @@ def maximize_window(hwnd: int) -> bool:
     if not api.user32.IsWindow(hwnd):
         raise Win32Error(f"Invalid hwnd: {hwnd}")
     # Under Windows & tiling WMs (e.g. GlazeWM), maximizing a minimized window directly often
-    # only restores it into a tiled half-screen slot. Restore first, then maximize and verify.
+    # only restores it into a tiled slot. Restore first, then maximize via ShowWindow and
+    # fallback to WM_SYSCOMMAND(SC_MAXIMIZE) if still not zoomed.
     if api.user32.IsIconic(hwnd):
         api.user32.ShowWindow(hwnd, api.SW_RESTORE)
         time.sleep(0.06)
@@ -295,6 +296,9 @@ def maximize_window(hwnd: int) -> bool:
     if not api.user32.IsZoomed(hwnd):
         time.sleep(0.05)
         ok = bool(api.user32.ShowWindow(hwnd, api.SW_SHOWMAXIMIZED)) or ok
+    if not api.user32.IsZoomed(hwnd):
+        api.user32.PostMessageW(hwnd, api.WM_SYSCOMMAND, api.SC_MAXIMIZE, 0)
+        time.sleep(0.08)
     return ok or bool(api.user32.IsZoomed(hwnd))
 
 

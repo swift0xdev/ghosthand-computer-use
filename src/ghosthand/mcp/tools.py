@@ -12,6 +12,7 @@ from mcp.server.mcpserver import MCPServer
 import mcp.types as types
 
 from ghosthand.apps import AppDriverRegistry, create_default_registry
+from ghosthand.apps.browser import BrowserDriver, navigate_browser_via_omnibox
 from ghosthand.background import BackgroundController
 from ghosthand.capture.engine import CaptureEngine
 from ghosthand.cdp.client import CDPClient
@@ -22,7 +23,11 @@ from ghosthand.errors import GhostHandError, PolicyBlockedError
 from ghosthand.grounding import resolve_text_target
 from ghosthand.input.keyboard import KeyboardController
 from ghosthand.input.mouse import MouseButton, MouseController
-from ghosthand.input.spatial_tracker import ShortcutTargetResolver, format_keycap_label
+from ghosthand.input.spatial_tracker import (
+    ShortcutTargetResolver,
+    format_keycap_label,
+    normalize_shortcut,
+)
 from ghosthand.input.verifier import ActionVerifier
 from ghosthand.mcp.profiles import tools_for_profile
 from ghosthand.ocr.winrt_ocr import WinRTOCREngine
@@ -43,6 +48,7 @@ from ghosthand.types import (
 )
 from ghosthand.uia.adapters import detect_app_family
 from ghosthand.uia.patterns import execute_element_pattern, read_element_text_pattern
+from ghosthand.uia.pruner import detect_raw_media_stream
 from ghosthand.uia.search import find_matching_elements
 from ghosthand.vision import find_template_matches, render_zoom_crop
 from ghosthand.workflows import WorkflowEngine, WorkflowStep
@@ -389,10 +395,12 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                 )
 
             app_profile = detect_app_family(snap.foreground_window)
+            media_warn = detect_raw_media_stream(snap.foreground_window, snap)
             header: dict[str, Any] = {
                 "ok": True,
                 "state_id": snap.state_id,
                 "timestamp_ms": snap.timestamp_ms,
+                "coord_space": "normalized_0_1000",
                 "reference_bounds": snap.reference_bounds.model_dump(),
                 "app_family": snap.app_family,
                 "prefers_cdp": app_profile.prefers_cdp,
@@ -405,6 +413,9 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                         "title": snap.foreground_window.title,
                         "process_name": snap.foreground_window.process_name,
                         "dpi": snap.foreground_window.dpi,
+                        "dpi_scale": round((snap.foreground_window.dpi or 96) / 96.0, 2),
+                        "is_maximized": snap.foreground_window.is_maximized,
+                        "bounds": snap.foreground_window.bounds.model_dump(),
                     }
                     if snap.foreground_window
                     else None
@@ -420,6 +431,9 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
             }
             if snap.browser_tabs:
                 header["browser_tabs"] = list(snap.browser_tabs)
+            if media_warn:
+                header["raw_media_stream_detected"] = True
+                header["warnings"] = [media_warn]
             if snap.delta_summary:
                 header["delta_summary"] = snap.delta_summary
             if snap.capture_warning:
@@ -834,12 +848,22 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
     # ------------------------------------------------------------------
     # 6. press_keys
     # ------------------------------------------------------------------
-    def press_keys(keys: str, hold_ms: int = 25) -> str:
+    def press_keys(keys: str, hold_ms: int = 25, force: bool = False) -> str:
         def _run() -> ActionResult:
             t0 = time.perf_counter()
             fg_win = get_foreground_window_info()
             rt.policy.check_window(fg_win, action="press_keys")
             rt.policy.check_shortcut(keys)
+
+            if not force and normalize_shortcut(keys) == "ctrl+s":
+                media_warn = detect_raw_media_stream(fg_win, rt.store.latest())
+                if media_warn:
+                    raise GhostHandError(
+                        media_warn,
+                        code="media_stream_save_warning",
+                        hint="Close this videoplayback tab and use a direct download link, or pass force=True to override.",
+                        details={"warning": media_warn, "keys": keys},
+                    )
 
             if rt.config.policy.dry_run:
                 return ActionResult(
@@ -994,9 +1018,70 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
         regex: bool = False,
         state_id: str | None = None,
         limit: int = 15,
+        refresh_if_stale: bool = True,
     ) -> str:
         try:
-            snap = rt.store.validate_state(state_id)
+            latest = rt.store.latest()
+            stale_reason: str | None = None
+            requested_state_id = state_id
+            refreshed = False
+
+            if latest is None:
+                if not refresh_if_stale:
+                    rt.store.validate_state(state_id)
+                snap = rt.observer.observe(include_screenshot=False, content_only=True)
+                refreshed = True
+                stale_reason = "No cached desktop state existed; automatically observed fresh UI tree."
+            else:
+                found_snap = rt.store.get(state_id) if state_id is not None else latest
+                if found_snap is None:
+                    if not refresh_if_stale:
+                        rt.store.validate_state(state_id)
+                    stale_reason = f"Requested state_id '{state_id}' was unknown or evicted (latest was '{latest.state_id}')."
+                    snap = rt.observer.observe(include_screenshot=False, content_only=True)
+                    refreshed = True
+                else:
+                    snap = found_snap
+                    reasons: list[str] = []
+                    if state_id is not None and snap.state_id != latest.state_id:
+                        reasons.append(
+                            f"state_id '{state_id}' is older than latest '{latest.state_id}'"
+                        )
+                    now_ms = int(time.time() * 1000)
+                    age_ms = now_ms - snap.timestamp_ms
+                    if age_ms > rt.config.policy.state_max_age_ms:
+                        reasons.append(f"state '{snap.state_id}' expired ({age_ms}ms old)")
+
+                    fg_now = get_foreground_window_info()
+                    if fg_now is not None and snap.foreground_window is not None:
+                        if fg_now.hwnd != snap.foreground_window.hwnd:
+                            reasons.append(
+                                f"foreground window changed from '{snap.foreground_window.title}' "
+                                f"(hwnd={snap.foreground_window.hwnd}) to '{fg_now.title}' (hwnd={fg_now.hwnd})"
+                            )
+                        elif fg_now.title != snap.foreground_window.title:
+                            reasons.append(
+                                f"foreground window title changed from '{snap.foreground_window.title}' "
+                                f"to '{fg_now.title}'"
+                            )
+
+                    if state_id is None and rt.events.is_running:
+                        latest_ev_ts = rt.events.latest_structural_timestamp_ms()
+                        if latest_ev_ts > snap.timestamp_ms:
+                            reasons.append(
+                                f"UI events occurred after state '{snap.state_id}' was captured"
+                            )
+
+                    if reasons:
+                        stale_reason = "; ".join(reasons)
+                        if refresh_if_stale:
+                            snap = rt.observer.observe(
+                                hwnd=snap.scope_hwnd,
+                                include_screenshot=False,
+                                content_only=True,
+                            )
+                            refreshed = True
+
             matches = find_matching_elements(
                 snap.elements,
                 query=query,
@@ -1006,16 +1091,21 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                 regex=regex,
                 limit=limit,
             )
-            return _json_text(
-                {
-                    "ok": True,
-                    "state_id": snap.state_id,
-                    "count": len(matches),
-                    "matches": [
-                        {"score": score, **elem.model_dump()} for score, elem in matches
-                    ],
-                }
-            )
+            payload: dict[str, Any] = {
+                "ok": True,
+                "state_id": snap.state_id,
+                "stale": stale_reason is not None,
+                "refreshed": refreshed,
+                "count": len(matches),
+                "matches": [
+                    {"score": score, **elem.model_dump()} for score, elem in matches
+                ],
+            }
+            if requested_state_id is not None and requested_state_id != snap.state_id:
+                payload["requested_state_id"] = requested_state_id
+            if stale_reason is not None:
+                payload["stale_warning"] = stale_reason
+            return _json_text(payload)
         except Exception as exc:
             return _error_response(exc)[0].text
 
@@ -1191,11 +1281,24 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                 ok = move_resize_window(hwnd, x=x, y=y, width=width, height=height)
             elif operation == "close":
                 ok = close_window(hwnd)
+            after_info = get_window_info(hwnd) if operation != "close" else None
+            details: dict[str, Any] = {"hwnd": hwnd, "operation": operation}
+            if after_info is not None:
+                details["bounds"] = after_info.bounds.model_dump()
+                details["is_maximized"] = after_info.is_maximized
+                details["is_minimized"] = after_info.is_minimized
+                details["dpi"] = after_info.dpi
+                if operation == "maximize" and not after_info.is_maximized:
+                    details["warning"] = (
+                        "Window is not OS-maximized (is_maximized=False); likely constrained by a tiling "
+                        "window manager (e.g. GlazeWM). Effective window bounds are reported in details.bounds."
+                    )
             return ActionResult(
                 ok=ok,
                 action=f"manage_window:{operation}",
                 method=f"win32.{operation}",
                 message=f"Window {hwnd} {operation}: {'ok' if ok else 'failed'}",
+                details=details,
             )
 
         try:
@@ -2240,10 +2343,16 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
 
             executed: list[dict[str, Any]] = []
             prev_step_clicked = False
+            pending_settle_s = 0.0
+            did_navigate_or_tab = False
             with rt.input_lock.acquire("act_batch"):
                 for idx, step in enumerate(steps):
                     rt.killswitch.assert_clear()
                     op = str(step.get("op") or step.get("action") or "").lower().strip()
+                    if pending_settle_s > 0.0 and op not in ("sleep", "wait_ms"):
+                        if not rt.config.policy.dry_run:
+                            time.sleep(pending_settle_s)
+                        pending_settle_s = 0.0
                     if op == "click":
                         eid = step.get("element_id")
                         sid = step.get("som_id")
@@ -2379,12 +2488,29 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                     elif op == "press_keys":
                         keys = str(step.get("keys") or "")
                         rt.policy.check_shortcut(keys)
+                        norm_k = normalize_shortcut(keys)
+                        if not bool(step.get("force", False)) and norm_k == "ctrl+s":
+                            fg_now = get_foreground_window_info()
+                            media_warn = detect_raw_media_stream(fg_now, rt.store.latest())
+                            if media_warn:
+                                raise GhostHandError(
+                                    media_warn,
+                                    code="media_stream_save_warning",
+                                    hint="Close this videoplayback tab and use a direct download link, or pass force=True.",
+                                )
                         if not rt.config.policy.dry_run:
-                            rt.choreograph_shortcut(keys)
+                            rt.choreograph_shortcut(keys, fg=get_foreground_window_info())
                             if "+" in keys:
                                 rt.keyboard.press_chord(keys)
                             else:
                                 rt.keyboard.press_key(keys)
+                            if norm_k in ("ctrl+t", "ctrl+n", "ctrl+shift+n"):
+                                # Allow Chromium/Brave renderer to allocate the new tab and focus its omnibox
+                                pending_settle_s = max(pending_settle_s, 0.28)
+                                did_navigate_or_tab = True
+                            elif norm_k in ("ctrl+w", "ctrl+tab", "ctrl+shift+tab", "ctrl+shift+t"):
+                                pending_settle_s = max(pending_settle_s, 0.10)
+                                did_navigate_or_tab = True
                         prev_step_clicked = False
                         executed.append({"index": idx, "op": "press_keys", "keys": keys})
                     elif op == "navigate":
@@ -2397,15 +2523,32 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                                 f"Blocked unsafe URL in act_batch.navigate: '{url_str}'",
                                 code="policy_blocked",
                             )
+                        nav_method = "dry_run"
                         if not rt.config.policy.dry_run:
-                            rt.choreograph_shortcut("ctrl+l")
-                            rt.keyboard.press_chord("ctrl+l")
-                            time.sleep(0.045)
-                            rt.keyboard.press_key("backspace")
-                            time.sleep(0.02)
-                            rt.keyboard.type_text(url_str, press_enter=True)
+                            nav_hwnd = int(step.get("hwnd") or hwnd or 0)
+                            if nav_hwnd > 0:
+                                fg_cur = get_foreground_window_info()
+                                if fg_cur is None or fg_cur.hwnd != nav_hwnd:
+                                    win_focus_window(nav_hwnd)
+                                    time.sleep(0.08)
+                            cdp_used = False
+                            try:
+                                b_drv = rt.app_registry.get("browser")
+                                if isinstance(b_drv, BrowserDriver):
+                                    cdp_msg = b_drv._try_cdp_action("navigate", {"url": url_str}, rt)
+                                    if cdp_msg is not None:
+                                        cdp_used = True
+                                        nav_method = "cdp"
+                            except Exception:
+                                cdp_used = False
+                            if not cdp_used:
+                                navigate_browser_via_omnibox(
+                                    rt, url_str, expected_hwnd=nav_hwnd if nav_hwnd > 0 else None
+                                )
+                                nav_method = "omnibox"
+                            did_navigate_or_tab = True
                         prev_step_clicked = False
-                        executed.append({"index": idx, "op": "navigate", "url": url_str})
+                        executed.append({"index": idx, "op": "navigate", "url": url_str, "method": nav_method})
                     elif op == "focus_window":
                         f_hwnd = int(step.get("hwnd") or 0)
                         if f_hwnd <= 0:
@@ -2413,6 +2556,7 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                         rt.policy.check_window(get_window_info(f_hwnd), action="act_batch.focus_window")
                         if not rt.config.policy.dry_run:
                             win_focus_window(f_hwnd)
+                            pending_settle_s = max(pending_settle_s, 0.12)
                         prev_step_clicked = False
                         executed.append({"index": idx, "op": "focus_window", "hwnd": f_hwnd})
                     elif op == "manage_window":
@@ -2424,15 +2568,26 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                                 code="invalid_step",
                             )
                         rt.policy.check_window(get_window_info(m_hwnd), action=f"act_batch.manage_window:{m_op}")
+                        step_rec: dict[str, Any] = {"index": idx, "op": "manage_window", "hwnd": m_hwnd, "operation": m_op}
                         if not rt.config.policy.dry_run:
                             if m_op == "minimize":
                                 minimize_window(m_hwnd)
                             elif m_op == "maximize":
                                 maximize_window(m_hwnd)
+                                pending_settle_s = max(pending_settle_s, 0.14)
                             else:
                                 restore_window(m_hwnd)
+                                pending_settle_s = max(pending_settle_s, 0.12)
+                            after_w = get_window_info(m_hwnd)
+                            if after_w is not None:
+                                step_rec["bounds"] = after_w.bounds.model_dump()
+                                step_rec["is_maximized"] = after_w.is_maximized
+                                if m_op == "maximize" and not after_w.is_maximized:
+                                    step_rec["warning"] = (
+                                        "Window is not OS-maximized (likely tiling WM such as GlazeWM)."
+                                    )
                         prev_step_clicked = False
-                        executed.append({"index": idx, "op": "manage_window", "hwnd": m_hwnd, "operation": m_op})
+                        executed.append(step_rec)
                     elif op in ("sleep", "wait_ms"):
                         ms = max(0, min(5000, int(step.get("ms") or 100)))
                         if not rt.config.policy.dry_run:
@@ -2440,6 +2595,9 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                         executed.append({"index": idx, "op": "sleep", "ms": ms})
                     else:
                         raise GhostHandError(f"Unsupported act_batch op: '{op}'", code="invalid_step")
+
+            if reobserve and did_navigate_or_tab and not rt.config.policy.dry_run:
+                time.sleep(0.22)
 
             after_snap = (
                 rt.observer.observe(
@@ -2464,6 +2622,8 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                         "hwnd": after_snap.foreground_window.hwnd,
                         "title": after_snap.foreground_window.title,
                         "process_name": after_snap.foreground_window.process_name,
+                        "is_maximized": after_snap.foreground_window.is_maximized,
+                        "bounds": after_snap.foreground_window.bounds.model_dump(),
                     }
                     if after_snap.foreground_window
                     else None
@@ -2472,6 +2632,10 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                 diff_details["cdp_available"] = after_snap.cdp_available
                 if after_snap.browser_tabs:
                     diff_details["browser_tabs"] = list(after_snap.browser_tabs)
+                batch_media_warn = detect_raw_media_stream(after_snap.foreground_window, after_snap)
+                if batch_media_warn:
+                    diff_details["raw_media_stream_detected"] = True
+                    diff_details["warnings"] = [batch_media_warn]
                 diff_details["ui_tree"] = after_snap.tree_text
             if before_snap is not None and after_snap is not None:
                 st_diff = diff_states(before_snap, after_snap)
