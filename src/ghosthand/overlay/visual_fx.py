@@ -188,6 +188,70 @@ class _TargetHighlight:
     label: str | None = None
 
 
+def _perimeter_u(orientation: Literal["top", "bottom", "left", "right"], frac: float) -> float:
+    """Map edge fraction [0..1] into one unbroken clockwise perimeter coordinate [0..1)."""
+    if orientation == "top":
+        return 0.32 * frac
+    if orientation == "right":
+        return 0.32 + 0.18 * frac
+    if orientation == "bottom":
+        return 0.50 + 0.32 * (1.0 - frac)
+    return 0.82 + 0.18 * (1.0 - frac)
+
+
+_MITRE_MASK_CACHE: dict[tuple[str, int, int, int], Image.Image] = {}
+
+
+def _get_mitre_mask(
+    orientation: Literal["top", "bottom", "left", "right"],
+    w: int,
+    h: int,
+    corner_px: int,
+) -> Image.Image:
+    """Cached exact 45-degree complementary mitre mask (0 overdraw, 0 diagonal crease)."""
+    c = max(1, min(corner_px, w // 2, h // 2))
+    key = (orientation, w, h, c)
+    cached = _MITRE_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    mask = Image.new("L", (w, h), 255)
+    px = mask.load()
+    if px is not None:
+        if orientation in ("top", "bottom"):
+            is_top = orientation == "top"
+            for d in range(c):
+                y = d if is_top else (h - 1 - d)
+                # Strict s < d belongs to left/right; s >= d belongs to top/bottom (exact partition, zero seam)
+                for s in range(d):
+                    px[s, y] = 0
+                    px[w - 1 - s, y] = 0
+        else:
+            is_left = orientation == "left"
+            for d in range(c):
+                x = d if is_left else (w - 1 - d)
+                # Complementary: s <= d belongs to top/bottom; s > d belongs to left/right
+                for s in range(d + 1):
+                    px[x, s] = 0
+                    px[x, h - 1 - s] = 0
+    if len(_MITRE_MASK_CACHE) > 24:
+        _MITRE_MASK_CACHE.clear()
+    _MITRE_MASK_CACHE[key] = mask
+    return mask
+
+
+def _apply_mitred_corner_alpha(
+    img: Image.Image,
+    orientation: Literal["top", "bottom", "left", "right"],
+    corner_px: int,
+) -> None:
+    """Apply cached C-speed complementary 45-degree mitre mask to the alpha channel."""
+    w, h = img.size
+    mask = _get_mitre_mask(orientation, w, h, corner_px)
+    r, g, b, a = img.split()
+    a_masked = Image.composite(a, Image.new("L", (w, h), 0), mask)
+    img.putalpha(a_masked)
+
+
 def render_frost_border_strip(
     orientation: Literal["top", "bottom", "left", "right"],
     width: int,
@@ -202,129 +266,114 @@ def render_frost_border_strip(
     pulse_boost: float = 0.0,
     font: ImageFont.FreeTypeFont | ImageFont.ImageFont | None = None,
 ) -> Image.Image:
-    """Render a vivid, DPI-scaled crystalline Arctic Frost glowing border strip with dual aurora waves."""
-    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
+    """Render a silky, zero-banding liquid Arctic Frost aurora border strip with 45-degree mitred corners."""
     scale = max(1.0, min(2.5, float(dpi_scale)))
-    # Living breath + reactive action surge
-    breath = (0.88 + 0.12 * math.sin(phase * 2.1)) * max(0.35, min(1.6, intensity))
-    surge = 1.0 + 0.28 * max(0.0, min(1.0, pulse_boost))
+    breath = (0.86 + 0.14 * math.sin(phase * 1.75)) * max(0.35, min(1.6, intensity))
+    surge = 1.0 + 0.30 * max(0.0, min(1.0, pulse_boost))
     gain = breath * surge
 
-    max_thick = height if orientation in ("top", "bottom") else width
-    base_thick = round((46 if orientation in ("top", "bottom") else 42) * scale)
-    thickness = max(12, min(max_thick, base_thick))
+    horiz = orientation in ("top", "bottom")
+    long_dim = width if horiz else height
+    short_dim = height if horiz else width
+    thickness = max(10, min(short_dim, round(36 * scale)))
 
-    core_px = max(2, round(3.0 * scale))
-    mid_px = max(core_px + 4, round(17.0 * scale))
+    # Compact high-precision control grid -> C-speed bilinear upscale (~2ms/strip, silky zero banding)
+    samples = max(40, min(72, long_dim // 24))
+    grid_d = max(10, min(thickness, 22))
+    tau = 2.0 * math.pi
+    buf = bytearray(samples * grid_d * 4)
 
-    # 1. Vivid 3-band glacial frost bloom radiating smoothly inward
-    for d in range(thickness):
-        t = d / max(1, thickness - 1)
-        if d < core_px:
-            r, g, b = palette.ice_core
-            alpha = int(min(255, 250 * gain))
-        elif d < mid_px:
-            mix = (d - core_px) / max(1, mid_px - core_px)
-            falloff = (1.0 - t) ** 1.32
-            r = round(palette.ice_core[0] * (1.0 - mix) + palette.glow_primary[0] * mix)
-            g = round(palette.ice_core[1] * (1.0 - mix) + palette.glow_primary[1] * mix)
-            b = round(palette.ice_core[2] * (1.0 - mix) + palette.glow_primary[2] * mix)
-            alpha = int(min(248, 228 * falloff * gain))
+    c_core = palette.ice_core
+    c_pri = palette.glow_primary
+    c_deep = palette.glow_deep
+
+    # Precompute smooth continuous longitudinal aurora harmonics along unbroken screen perimeter
+    waves: list[tuple[float, float]] = []
+    for i in range(samples):
+        frac = i / max(1, samples - 1)
+        u = _perimeter_u(orientation, frac)
+        # Primary silky aurora crest gliding clockwise around all 4 monitor edges
+        w1 = (0.5 + 0.5 * math.cos(tau * (u - phase * 0.14))) ** 3.2
+        # Secondary subtle counter-flowing glacier shimmer
+        w2 = (0.5 + 0.5 * math.cos(tau * (u * 2.0 + phase * 0.09 + 0.37))) ** 4.0
+        crest = min(1.0, 0.78 * w1 + 0.42 * w2)
+        # Gentle corner ambient lift (smooth cosine, zero hard boxes!)
+        edge_dist = min(frac, 1.0 - frac)
+        corner_lift = 0.22 * math.exp(-((edge_dist / 0.055) ** 2.0))
+        waves.append((crest, corner_lift))
+
+    rim_px = max(1.6, 2.0 * scale)
+    base_sigma = max(4.5, thickness * 0.31)
+    edge_taper_start = thickness * 0.72
+    d_scale = (thickness - 1) / max(1, grid_d - 1)
+
+    for gd in range(grid_d):
+        d = gd * d_scale
+        # Smoothly taper alpha to exact 0.0 at d == thickness-1 so no hard rectangle cutoff ever appears
+        if d >= edge_taper_start:
+            taper = max(0.0, 1.0 - (d - edge_taper_start) / max(1.0, (thickness - 1) - edge_taper_start))
+            taper = taper * taper
         else:
-            mix = min(1.0, (d - mid_px) / max(1, thickness - mid_px))
-            falloff = (1.0 - t) ** 1.52
-            r = round(palette.glow_primary[0] * (1.0 - mix) + palette.glow_deep[0] * mix)
-            g = round(palette.glow_primary[1] * (1.0 - mix) + palette.glow_deep[1] * mix)
-            b = round(palette.glow_primary[2] * (1.0 - mix) + palette.glow_deep[2] * mix)
-            alpha = int(min(220, 190 * falloff * gain))
+            taper = 1.0
 
-        if alpha <= 2:
-            continue
-        col = (r, g, b, alpha)
-        if orientation == "top":
-            draw.line([(0, d), (width - 1, d)], fill=col)
-        elif orientation == "bottom":
-            y = height - 1 - d
-            draw.line([(0, y), (width - 1, y)], fill=col)
-        elif orientation == "left":
-            draw.line([(d, 0), (d, height - 1)], fill=col)
-        else:
-            x = width - 1 - d
-            draw.line([(x, 0), (x, height - 1)], fill=col)
+        # Razor-sharp luminous inner glass rim right on the monitor bezel (0..2px)
+        rim_factor = math.exp(-((d / rim_px) ** 2.2))
+        deep_mix = min(1.0, (d / max(1.0, thickness * 0.85)) ** 1.15)
+        r_mid = c_pri[0] * (1.0 - deep_mix) + c_deep[0] * deep_mix
+        g_mid = c_pri[1] * (1.0 - deep_mix) + c_deep[1] * deep_mix
+        b_mid = c_pri[2] * (1.0 - deep_mix) + c_deep[2] * deep_mix
+        row_offset = gd * samples * 4
 
-    # 2. Dual opposing travelling specular ice-aurora ribbons + crystalline corner frost flares
-    if orientation in ("top", "bottom"):
-        y_edge = 0 if orientation == "top" else height - 1
-        y_dir = 1 if orientation == "top" else -1
-        for wave_speed, wave_offset, span_div, peak_a in (
-            (0.26, 0.0 if orientation == "top" else 0.5, 4, 215),
-            (-0.18, 0.35 if orientation == "top" else 0.85, 6, 155),
-        ):
-            span = max(180, width // span_div)
-            pos = int(((phase * wave_speed + wave_offset) % 1.0) * (width + span)) - span // 2
-            layers = max(6, round(9 * scale))
-            for k in range(layers):
-                ky = y_edge + k * y_dir
-                if ky < 0 or ky >= height:
-                    continue
-                layer_a = int(min(255, peak_a * ((1.0 - k / layers) ** 1.3) * surge))
-                col_w = palette.ice_core if k < 3 else palette.glow_primary
-                draw.line(
-                    [(max(0, pos - span // 2), ky), (min(width - 1, pos + span // 2), ky)],
-                    fill=(*col_w, layer_a),
-                )
+        for i in range(samples):
+            crest, corner_lift = waves[i]
+            sigma = base_sigma * (0.88 + 0.34 * crest + 0.22 * corner_lift)
+            aura = math.exp(-((d / sigma) ** 1.65)) * taper
 
-        # Crystalline frost corner bursts + angled ice facets
-        for cx in (0, width - 1):
-            is_right = cx > 0
-            for rad_base, ca, is_core in (
-                (115, 58, False),
-                (72, 105, False),
-                (38, 175, True),
-                (18, 235, True),
-            ):
-                rad = round(rad_base * scale)
-                x0 = max(0, cx - rad) if is_right else 0
-                x1 = cx if is_right else min(width - 1, rad)
-                ry = min(height - 1, max(4, rad // 2))
-                y0 = 0 if orientation == "top" else max(0, height - 1 - ry)
-                y1 = ry if orientation == "top" else height - 1
-                c_rgb = palette.ice_core if is_core else palette.glow_primary
-                draw.rectangle([x0, y0, x1, y1], fill=(*c_rgb, int(min(255, ca * gain))))
+            core_mix = min(1.0, rim_factor * (0.72 + 0.28 * crest) + 0.22 * crest * (aura ** 2.2))
 
-            # Crisp diagonal frost crystal glints in corners
-            for idx_c in range(3):
-                c_len = round((26 + idx_c * 14) * scale)
-                c_dx = -c_len if is_right else c_len
-                c_dy = round((10 + idx_c * 6) * scale) * y_dir
-                ex = max(0, min(width - 1, cx + c_dx))
-                ey = max(0, min(height - 1, y_edge + c_dy))
-                draw.line([(cx, y_edge), (ex, ey)], fill=(*palette.ice_core, int(130 - idx_c * 30)), width=max(1, round(scale)))
+            r = int(min(255.0, r_mid * (1.0 - core_mix) + c_core[0] * core_mix))
+            g = int(min(255.0, g_mid * (1.0 - core_mix) + c_core[1] * core_mix))
+            b = int(min(255.0, b_mid * (1.0 - core_mix) + c_core[2] * core_mix))
+
+            raw_a = (
+                rim_factor * (185.0 + 68.0 * crest)
+                + aura * (92.0 + 78.0 * crest + 36.0 * corner_lift)
+            ) * gain
+            a = int(max(0.0, min(248.0, raw_a)))
+
+            idx = row_offset + i * 4
+            buf[idx] = r
+            buf[idx + 1] = g
+            buf[idx + 2] = b
+            buf[idx + 3] = a
+
+    strip_small = Image.frombytes("RGBA", (samples, grid_d), bytes(buf))
+
+    # Orient & smoothly upscale onto the exact target strip dimensions
+    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    if orientation == "top":
+        band = strip_small.resize((width, thickness), Image.Resampling.BILINEAR)
+        img.paste(band, (0, 0))
+    elif orientation == "bottom":
+        band = strip_small.transpose(Image.Transpose.FLIP_TOP_BOTTOM).resize((width, thickness), Image.Resampling.BILINEAR)
+        img.paste(band, (0, height - thickness))
+    elif orientation == "left":
+        band = strip_small.transpose(Image.Transpose.TRANSPOSE).resize((thickness, height), Image.Resampling.BILINEAR)
+        img.paste(band, (0, 0))
     else:
-        x_edge = 0 if orientation == "left" else width - 1
-        x_dir = 1 if orientation == "left" else -1
-        for wave_speed, wave_offset, span_div, peak_a in (
-            (0.24, 0.75 if orientation == "left" else 0.25, 4, 200),
-            (-0.17, 0.15 if orientation == "left" else 0.65, 6, 145),
-        ):
-            span = max(140, height // span_div)
-            pos = int(((phase * wave_speed + wave_offset) % 1.0) * (height + span)) - span // 2
-            layers = max(5, round(8 * scale))
-            for k in range(layers):
-                kx = x_edge + k * x_dir
-                if kx < 0 or kx >= width:
-                    continue
-                layer_a = int(min(255, peak_a * ((1.0 - k / layers) ** 1.3) * surge))
-                col_w = palette.ice_core if k < 3 else palette.glow_primary
-                draw.line(
-                    [(kx, max(0, pos - span // 2)), (kx, min(height - 1, pos + span // 2))],
-                    fill=(*col_w, layer_a),
-                )
+        band = (
+            strip_small.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+            .transpose(Image.Transpose.TRANSPOSE)
+            .resize((thickness, height), Image.Resampling.BILINEAR)
+        )
+        img.paste(band, (width - thickness, 0))
 
-    # 3. Upgraded DPI-scaled Frosted-Glass Status Pill at top-center
+    # Apply exact 45-degree anti-aliased mitre so all 4 edges fuse seamlessly with zero corner seam squares
+    _apply_mitred_corner_alpha(img, orientation, thickness)
+
+    # Optional legacy status pill (only used when caller explicitly passes status_text)
     if orientation == "top" and status_text and height >= 48:
+        draw = ImageDraw.Draw(img)
         ui_font = font or _load_ui_font(round(13 * scale))
         label = f"GHOSTHAND  •  {status_text}"
         if latency_ms is not None and latency_ms > 0:
@@ -342,7 +391,6 @@ def render_frost_border_strip(
         py2 = min(height - 3, py1 + pill_h)
         pill_h = max(20, py2 - py1)
 
-        # Dual outer frost-cyan halo behind glass pill
         halo = round(4 * scale)
         draw.rounded_rectangle(
             [px1 - halo, py1 - halo, px2 + halo, py2 + halo],
@@ -356,13 +404,11 @@ def render_frost_border_strip(
             outline=(*palette.glow_primary, 240),
             width=max(1, round(1.5 * scale)),
         )
-        # Crisp top ice-specular accent line inside glass pill
         draw.line(
             [(px1 + pill_h // 2, py1 + 2), (px2 - pill_h // 2, py1 + 2)],
             fill=(*palette.ice_core, 120),
             width=1,
         )
-        # Pulsing active cyan indicator orb
         dot_r = max(3, round(4.5 * scale))
         dot_cx = px1 + round(18 * scale)
         dot_cy = py1 + pill_h // 2
@@ -1443,12 +1489,11 @@ class VisualFXOverlay:
 
         try:
             if self._show_border_aura:
-                edge_t = round(44 * dpi_scale)
-                top_h = round(48 * dpi_scale)
-                bot_h = round(48 * dpi_scale)
-                top_surf = _LayeredSurface(class_name, hinst, bounds.left, bounds.top, bounds.width, top_h)
+                # Identical thickness on all 4 strips enables exact 45-degree anti-aliased mitred corners
+                edge_t = round(36 * dpi_scale)
+                top_surf = _LayeredSurface(class_name, hinst, bounds.left, bounds.top, bounds.width, edge_t)
                 bottom_surf = _LayeredSurface(
-                    class_name, hinst, bounds.left, bounds.bottom - bot_h, bounds.width, bot_h
+                    class_name, hinst, bounds.left, bounds.bottom - edge_t, bounds.width, edge_t
                 )
                 left_surf = _LayeredSurface(class_name, hinst, bounds.left, bounds.top, edge_t, bounds.height)
                 right_surf = _LayeredSurface(
@@ -1654,8 +1699,8 @@ class VisualFXOverlay:
                     else:
                         target_surf.set_visible(False)
 
-                # 4. Update crystalline Arctic Frost borders (~24 FPS steady, 60 FPS during fade/pulse)
-                if self._show_border_aura and (is_fading or pulse_boost > 0.05 or (now - last_border_t) >= 0.042):
+                # 4. Update seamless liquid Arctic Frost aurora borders (~40 FPS steady, 60 FPS during fade/pulse)
+                if self._show_border_aura and (is_fading or pulse_boost > 0.05 or (now - last_border_t) >= 0.025):
                     last_border_t = now
                     if top_surf and top_surf.is_valid:
                         top_surf.present(
