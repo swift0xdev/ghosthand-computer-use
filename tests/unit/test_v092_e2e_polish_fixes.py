@@ -12,6 +12,7 @@ from ghosthand.config import GhostHandConfig
 from ghosthand.input.verifier import VerificationOutcome
 from ghosthand.mcp.server import build_mcp_server
 from ghosthand.types import Point, Rect, UIElement, UIStateSnapshot, WindowInfo
+from ghosthand.uia.adapters import detect_app_family
 from ghosthand.uia.pruner import detect_modal_dialog, extract_browser_tabs, prune_uia_nodes
 from ghosthand.uia.walker import RawUIANode
 
@@ -247,3 +248,99 @@ def test_detect_modal_dialog_identifies_win32_and_winui_dialogs() -> None:
     )
     assert detect_modal_dialog(_brave_win(), (winui_dlg,)) is True
     assert detect_modal_dialog(_brave_win(), ()) is False
+
+
+def test_duplicate_title_browser_tabs_not_collapsed_and_win11_notepad_classified_winui3() -> None:
+    ref = Rect(left=0, top=0, right=1920, bottom=1080)
+    raw = [
+        _node(1, None, 0, "Decepticon - Brave", "Window", ref),
+        _node(2, 1, 1, "Decepticon", "TabItem", Rect(left=10, top=4, right=180, bottom=36)),
+        _node(3, 1, 1, "Trending", "TabItem", Rect(left=190, top=4, right=360, bottom=36)),
+        _node(4, 1, 1, "Decepticon", "TabItem", Rect(left=370, top=4, right=540, bottom=36)),
+    ]
+    tabs = extract_browser_tabs(raw)
+    assert len(tabs) == 3  # Both identical-title tabs preserved with distinct indices!
+    assert [t["index"] for t in tabs] == [0, 1, 2]
+    # Rightmost matching tab marked active when IsSelected wasn't exposed
+    assert tabs[0]["is_active"] is False
+    assert tabs[2]["is_active"] is True
+
+    win11_notepad = WindowInfo(
+        hwnd=777,
+        pid=5440,
+        tid=1,
+        title="Untitled - Notepad",
+        class_name="Notepad",
+        process_name="Notepad.exe",
+        executable_path=r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.2609.11.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe",
+        bounds=Rect(left=100, top=100, right=900, bottom=700),
+        is_visible=True,
+        is_minimized=False,
+        is_maximized=False,
+        is_foreground=True,
+        is_cloaked=False,
+        z_order=0,
+    )
+    assert detect_app_family(win11_notepad).family == "winui3"
+
+
+def test_type_text_modal_spawn_and_manage_window_launch_app_telemetry() -> None:
+    cfg = GhostHandConfig(profile="full")
+    mcp, rt = build_mcp_server(cfg, manage_background=False)
+    save_win = _brave_win(title="Save as")
+    confirm_win = WindowInfo(
+        hwnd=5377104,
+        pid=5440,
+        tid=1,
+        title="Confirm Save As",
+        class_name="#32770",
+        process_name="Notepad.exe",
+        executable_path="Notepad.exe",
+        bounds=Rect(left=500, top=400, right=900, bottom=550),
+        is_visible=True,
+        is_minimized=False,
+        is_maximized=False,
+        is_foreground=True,
+        is_cloaked=False,
+        z_order=0,
+    )
+
+    type_tool = mcp._tool_manager._tools["type_text"]
+    manage_tool = mcp._tool_manager._tools["manage_window"]
+    launch_tool = mcp._tool_manager._tools["launch_app"]
+
+    fg_seq = iter([save_win, save_win, confirm_win])
+    with (
+        patch("ghosthand.mcp.tools.get_foreground_window_info", side_effect=lambda: next(fg_seq, confirm_win)),
+        patch.object(rt.keyboard, "type_text", return_value="sendinput.unicode"),
+        patch.object(rt, "choreograph_typing"),
+        patch.object(rt.visual_fx, "begin_activity", return_value=False),
+        patch.object(rt.visual_fx, "end_activity"),
+        patch("ghosthand.mcp.tools.time.sleep"),
+    ):
+        res_t = json.loads(type_tool.fn(text="report.md", press_enter=True))
+        assert res_t["ok"] is True
+        assert res_t["verified_change"] is True
+        assert res_t["details"]["foreground_changed"] is True
+        assert res_t["details"]["foreground_window"]["title"] == "Confirm Save As"
+
+    with (
+        patch("ghosthand.mcp.tools.get_window_info", return_value=confirm_win),
+        patch("ghosthand.mcp.tools.close_window", return_value=True),
+        patch.object(rt.visual_fx, "begin_activity", return_value=False),
+        patch.object(rt.visual_fx, "end_activity"),
+    ):
+        res_m = json.loads(manage_tool.fn(hwnd=5377104, operation="close"))
+        assert res_m["ok"] is True
+        assert res_m["verified_change"] is True
+        assert res_m["elapsed_ms"] >= 0.0
+
+    with (
+        patch("ghosthand.mcp.tools.win_launch_app", return_value=(5440, confirm_win)),
+        patch.object(rt.visual_fx, "begin_activity", return_value=False),
+        patch.object(rt.visual_fx, "end_activity"),
+    ):
+        res_l = json.loads(launch_tool.fn(target="notepad.exe"))
+        assert res_l["ok"] is True
+        assert res_l["verified_change"] is True
+

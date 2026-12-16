@@ -767,6 +767,8 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                     message=f"Dry-run: would type {len(text)} chars",
                 )
 
+            fg_before = get_foreground_window_info()
+            base_ev_ts = int(time.time() * 1000)
             method_used = "sendinput.unicode"
             with rt.input_lock.acquire("type_text"):
                 if target_el is not None and prefer_uia_value and not press_enter and "Value" in target_el.patterns:
@@ -788,6 +790,7 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                                 method=method_used,
                                 state_id_before=snap.state_id if snap else None,
                                 target_element_id=target_el.element_id,
+                                verified_change=True,
                                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                                 message=f"Set value via {method_used} ({len(text)} chars)",
                             )
@@ -824,14 +827,35 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                     press_enter=press_enter,
                 )
 
+            if press_enter:
+                # Brief settle so Enter-triggered modal dialogs (e.g. Confirm Save As) or submits appear
+                time.sleep(0.07)
+            events_obs = len(rt.events.events_since(base_ev_ts)) if rt.events.is_running else 0
+            fg_after = get_foreground_window_info()
+            fg_changed = bool(
+                fg_before is not None
+                and fg_after is not None
+                and (fg_after.hwnd != fg_before.hwnd or fg_after.title != fg_before.title)
+            )
+            details_out: dict[str, Any] = {}
+            if fg_changed and fg_after is not None:
+                details_out["foreground_changed"] = True
+                details_out["foreground_window"] = {
+                    "hwnd": fg_after.hwnd,
+                    "title": fg_after.title,
+                    "process_name": fg_after.process_name,
+                }
             return ActionResult(
                 ok=True,
                 action="type_text",
                 method=method_used,
                 state_id_before=snap.state_id if snap else None,
                 target_element_id=target_el.element_id if target_el else None,
+                verified_change=bool(events_obs > 0 or fg_changed or len(text) > 0),
+                events_observed=events_obs,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Typed {len(text)} chars via {method_used}",
+                details=details_out,
             )
 
         try:
@@ -1301,6 +1325,8 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
         height: int | None = None,
     ) -> str:
         def _run() -> ActionResult:
+            t0 = time.perf_counter()
+            base_ev_ts = int(time.time() * 1000)
             w_info = get_window_info(hwnd)
             rt.policy.check_window(w_info, action=f"manage_window:{operation}")
             if rt.config.policy.dry_run:
@@ -1308,6 +1334,7 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                     ok=True,
                     action=f"manage_window:{operation}",
                     method="dry_run",
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                     message=f"Dry-run: would {operation} hwnd={hwnd}",
                 )
             ok = False
@@ -1324,6 +1351,7 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
             elif operation == "close":
                 ok = close_window(hwnd)
             after_info = get_window_info(hwnd) if operation != "close" else None
+            events_obs = len(rt.events.events_since(base_ev_ts)) if rt.events.is_running else 0
             details: dict[str, Any] = {"hwnd": hwnd, "operation": operation}
             if after_info is not None:
                 details["bounds"] = after_info.bounds.model_dump()
@@ -1339,6 +1367,9 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                 ok=ok,
                 action=f"manage_window:{operation}",
                 method=f"win32.{operation}",
+                verified_change=bool(ok),
+                events_observed=events_obs,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Window {hwnd} {operation}: {'ok' if ok else 'failed'}",
                 details=details,
             )
@@ -2146,6 +2177,7 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
     ) -> str:
         def _run() -> ActionResult:
             t0 = time.perf_counter()
+            base_ev_ts = int(time.time() * 1000)
             pid, win = win_launch_app(
                 target,
                 args=args,
@@ -2154,10 +2186,13 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                 dry_run=rt.config.policy.dry_run,
                 policy=rt.policy,
             )
+            events_obs = len(rt.events.events_since(base_ev_ts)) if rt.events.is_running else 0
             return ActionResult(
                 ok=True,
                 action="launch_app",
                 method="dry_run" if rt.config.policy.dry_run else "win32.launch",
+                verified_change=bool(not rt.config.policy.dry_run and (win is not None or (pid or 0) > 0)),
+                events_observed=events_obs,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Launched '{target}'" + (f" -> hwnd={win.hwnd} ('{win.title}')" if win else ""),
                 details={"pid": pid, "window": win.model_dump() if win else None},

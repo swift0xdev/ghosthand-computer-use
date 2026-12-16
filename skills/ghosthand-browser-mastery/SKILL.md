@@ -114,9 +114,10 @@ Real-world websites frequently stack blocking overlays over content:
 ### Precision Scrolling Rules
 - **Always aim the cursor inside the scrollable pane**, NOT over a left filter sidebar, sticky header, or empty margin!
   - Good default on maximized web pages: `x=500, y=580, coord_space="normalized"` (center of main content area).
-- **Use smooth, decisive scroll amounts**:
-  - Reading list/feed/search results: `scroll(direction="down", amount=7, x=500, y=580, coord_space="normalized")` (or `delta_y=-7`).
+- **Use smooth, calibrated scroll amounts**:
+  - At **125%–150% Windows DPI** (120–144 DPI) on Chromium: `amount=3` or `amount=4` scrolls roughly **half a viewport** gently (ideal when inspecting top items), whereas `amount=7` jumps roughly a **full viewport**.
   - Long page jump: chain 2–3 scrolls in `act_batch` or send `press_keys("pagedown")` / `press_keys("end")` when jumping straight to the footer.
+- **Keep normalized `reference_bounds` consistent**: Passing `hwnd=...` to `observe_desktop` or `act_batch` scopes `0..1000` normalized coordinates to that window's bounds; omitting `hwnd` scopes them to the full monitor (which lets `reobserve` follow focus onto modal dialogs). Always check `reference_bounds` in the response when mixing explicit coordinates across states.
 - **Verify scroll actually moved**: Compare visible items in `observe_desktop(include_screenshot=False, content_only=True)` before and after scrolling. If items didn't move:
   1. Your `(x, y)` was over a non-scrolling sidebar or fixed header — shift `x` toward the scrollable column (e.g. `x=550, y=600`).
   2. Or the page reached the bottom (`Next Page` / pagination links visible).

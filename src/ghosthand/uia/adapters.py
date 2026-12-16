@@ -85,6 +85,7 @@ def detect_app_family(window: WindowInfo | None) -> AppAdapterProfile:
 
     proc = window.process_name.lower().strip()
     cls = window.class_name.lower()
+    exe_low = window.executable_path.lower()
 
     if proc in _ELECTRON_PROCS:
         return _ADAPTERS["electron"]
@@ -92,7 +93,12 @@ def detect_app_family(window: WindowInfo | None) -> AppAdapterProfile:
         return _ADAPTERS["chromium"]
     if proc == "explorer.exe" or "cabinetwclass" in cls:
         return _ADAPTERS["explorer"]
-    if "winui" in cls or "applicationframewindow" in cls or "desktopwindowxamlsource" in cls:
+    if (
+        "winui" in cls
+        or "applicationframewindow" in cls
+        or "desktopwindowxamlsource" in cls
+        or "microsoft.windowsnotepad" in exe_low
+    ):
         return _ADAPTERS["winui3"]
     if cls.startswith("hwndwrapper["):
         return _ADAPTERS["wpf"]

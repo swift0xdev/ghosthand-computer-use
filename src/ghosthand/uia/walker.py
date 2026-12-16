@@ -223,6 +223,8 @@ def walk_uia_tree(
                 sel_val = el.GetCachedPropertyValue(UIA_SELECTION_ITEM_IS_SELECTED_PROPERTY_ID)
                 if isinstance(sel_val, bool):
                     is_selected = sel_val
+                elif isinstance(sel_val, int) and sel_val in (1, -1):
+                    is_selected = True
             except Exception:
                 is_selected = False
             try:
@@ -231,6 +233,13 @@ def walk_uia_tree(
                 el_hwnd = 0
 
             patterns = _detect_patterns(el)
+            if not is_selected and "SelectionItem" in patterns:
+                try:
+                    sel_pat = el.GetCachedPattern(UIA_SELECTION_ITEM_PATTERN_ID)
+                    if sel_pat:
+                        is_selected = bool(sel_pat.CachedIsSelected)
+                except Exception:
+                    pass
             bounds = _safe_rect(el)
             value = "***" if is_password else _extract_value(el, patterns)
             runtime_id = _safe_runtime_id(el)

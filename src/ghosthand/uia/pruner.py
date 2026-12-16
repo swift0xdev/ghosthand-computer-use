@@ -144,7 +144,7 @@ def extract_browser_tabs(raw_nodes: Sequence[RawUIANode]) -> list[dict[str, Any]
     """
     in_doc: set[int] = set()
     tabs: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    seen_keys: set[tuple[Any, ...]] = set()
     root_title = ""
     if raw_nodes:
         root_title = _BROWSER_SUFFIX_RE.sub("", raw_nodes[0].name.strip()).strip().lower()
@@ -155,13 +155,23 @@ def extract_browser_tabs(raw_nodes: Sequence[RawUIANode]) -> list[dict[str, Any]
             continue
         if node.control_type == "TabItem" and node.name.strip():
             clean_title = _MEM_SUFFIX_RE.sub("", node.name.strip()).strip()
-            if not clean_title or clean_title in seen:
+            if not clean_title:
                 continue
-            seen.add(clean_title)
+            # Deduplicate by UIA RuntimeId (or screen position) so two distinct open tabs
+            # sharing the same page title are NEVER collapsed into one entry.
+            dedup_key: tuple[Any, ...] = (
+                ("rid", node.runtime_id)
+                if node.runtime_id
+                else ("pos", node.bounds.left, node.bounds.top, clean_title)
+            )
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
             is_selected = bool(node.is_selected)
             is_active = bool(is_selected or node.is_focused)
             tabs.append(
                 {
+                    "index": len(tabs),
                     "title": clean_title[:140],
                     "is_active": is_active,
                     "is_selected": is_selected,
@@ -170,8 +180,9 @@ def extract_browser_tabs(raw_nodes: Sequence[RawUIANode]) -> list[dict[str, Any]
             )
 
     # Secondary fallback: if no TabItem reported IsSelected/HasKeyboardFocus, match root Window title
+    # (iterate in reverse so a newly opened duplicate-title tab on the right is marked active).
     if tabs and root_title and not any(t["is_active"] for t in tabs):
-        for tab in tabs:
+        for tab in reversed(tabs):
             low_t = str(tab["title"]).lower()
             if low_t == root_title or root_title.startswith(low_t) or low_t.startswith(root_title):
                 tab["is_active"] = True
