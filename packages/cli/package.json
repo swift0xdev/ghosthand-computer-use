@@ -1,0 +1,47 @@
+{
+  "name": "ghosthand-computer-use",
+  "version": "0.9.0",
+  "description": "Native Windows 10 & 11 Computer-Use MCP launcher & auto-configurator for Antigravity (agy), OpenCode, Claude Code, ZCode, Freebuff, Cursor, Codex CLI, and any MCP client.",
+  "homepage": "https://github.com/swift0xdev/ghosthand-computer-use",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/swift0xdev/ghosthand-computer-use.git",
+    "directory": "packages/cli"
+  },
+  "bugs": {
+    "url": "https://github.com/swift0xdev/ghosthand-computer-use/issues"
+  },
+  "type": "module",
+  "bin": {
+    "ghosthand": "./dist/index.js",
+    "ghosthand-computer-use": "./dist/index.js"
+  },
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc --noEmit -p tsconfig.json"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "computer-use",
+    "windows",
+    "antigravity",
+    "opencode",
+    "claude-code",
+    "zcode",
+    "freebuff",
+    "cursor",
+    "codex",
+    "ui-automation",
+    "set-of-mark"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

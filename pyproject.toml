@@ -1,0 +1,117 @@
+[build-system]
+requires = ["hatchling>=1.26.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ghosthand-computer-use"
+version = "0.9.0"
+description = "Native Windows 10 & 11 Computer-Use MCP server with COM UI Automation, 60 FPS Arctic Frost VisualFX & Dynamic Island STOP HUD, HumanInputShield, WinRT OCR, Set-of-Mark vision, Chrome CDP, and 4 bundled Agent Skills for Antigravity (agy), OpenCode, Claude Code, ZCode, Freebuff, Cursor, and any MCP client."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.13"
+authors = [
+    { name = "swift.dev", email = "swift0xdev@users.noreply.github.com" },
+    { name = "GhostHand Contributors" },
+]
+keywords = [
+    "mcp",
+    "mcp-server",
+    "computer-use",
+    "windows",
+    "windows-10",
+    "windows-11",
+    "ui-automation",
+    "ocr",
+    "set-of-mark",
+    "ai-agents",
+    "antigravity",
+    "opencode",
+    "claude-code",
+    "zcode",
+    "freebuff",
+    "cursor",
+    "codex",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Win32 (MS Windows)",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows :: Windows 10",
+    "Operating System :: Microsoft :: Windows :: Windows 11",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Testing",
+    "Topic :: System :: Monitoring",
+]
+
+dependencies = [
+    "mcp>=1.6.0",
+    "pydantic>=2.10.0",
+    "comtypes>=1.4.8",
+    "mss>=10.0.0",
+    "pillow>=11.0.0",
+    "websockets>=14.0",
+    "starlette>=0.40.0",
+    "uvicorn>=0.30.0",
+    "typer>=0.15.0",
+    "rich>=13.9.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/swift0xdev/ghosthand-computer-use"
+Repository = "https://github.com/swift0xdev/ghosthand-computer-use"
+Documentation = "https://github.com/swift0xdev/ghosthand-computer-use/blob/main/docs/HOW_TO_USE.md"
+Issues = "https://github.com/swift0xdev/ghosthand-computer-use/issues"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+    "ruff>=0.9.0",
+    "mypy>=1.14.0",
+]
+ocr = [
+    "winrt-runtime>=2.3.0",
+    "winrt-Windows.Foundation>=2.3.0",
+    "winrt-Windows.Globalization>=2.3.0",
+    "winrt-Windows.Graphics.Imaging>=2.3.0",
+    "winrt-Windows.Media.Ocr>=2.3.0",
+    "winrt-Windows.Storage.Streams>=2.3.0",
+]
+wgc = [
+    "windows-capture>=1.4.0",
+]
+
+[project.scripts]
+ghosthand = "ghosthand.cli.main:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ghosthand"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills" = "ghosthand/bundled_skills"
+
+[tool.ruff]
+target-version = "py313"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP"]
+ignore = ["E501", "B008"]
+
+[tool.mypy]
+python_version = "3.13"
+warn_unused_ignores = true
+warn_redundant_casts = true
+check_untyped_defs = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["src"]
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: tests interacting with live Windows APIs on the host",
+]

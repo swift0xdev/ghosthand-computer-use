@@ -1,0 +1,285 @@
+"""Semantic UIA tree pruner: filters container noise, assigns deterministic IDs, renders compact text."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+import re
+from typing import Any
+
+from ghosthand.policy.redactor import is_sensitive_element
+from ghosthand.types import Point, Rect, UIElement
+from ghosthand.uia.walker import RawUIANode
+from ghosthand.win32.dpi import physical_to_normalized_point, physical_to_normalized_rect
+
+INTERACTIVE_CONTROL_TYPES = frozenset(
+    {
+        "Button",
+        "CheckBox",
+        "ComboBox",
+        "Edit",
+        "Hyperlink",
+        "ListItem",
+        "MenuItem",
+        "RadioButton",
+        "ScrollBar",
+        "Slider",
+        "Spinner",
+        "SplitButton",
+        "TabItem",
+        "TreeItem",
+        "DataItem",
+        "Document",
+    }
+)
+
+INFORMATIVE_TEXT_TYPES = frozenset({"Text", "StatusBar", "TitleBar", "HeaderItem"})
+NOISE_CONTAINER_TYPES = frozenset({"Pane", "Group", "Custom", "Separator", "Thumb", "Image"})
+BROWSER_CHROME_TYPES = frozenset({"TitleBar", "ToolBar", "Tab", "TabItem", "MenuBar", "StatusBar"})
+BROWSER_CHROME_NAME_HINTS = frozenset(
+    {
+        "address and search bar",
+        "reload",
+        "back",
+        "forward",
+        "extensions",
+        "new tab",
+        "minimize",
+        "maximize",
+        "close",
+        "bookmarks",
+        "favorites",
+    }
+)
+
+
+def is_node_interactive(node: RawUIANode) -> bool:
+    if node.control_type in INTERACTIVE_CONTROL_TYPES:
+        return True
+    actionable_patterns = {"Invoke", "Value", "Toggle", "SelectionItem", "ExpandCollapse", "RangeValue"}
+    return bool(actionable_patterns.intersection(node.patterns))
+
+
+_MEM_SUFFIX_RE = re.compile(r"\s*-\s*(?:High\s+)?[Mm]emory\s+usage\s*-\s*[\d.]+\s*[KMG]B\s*$")
+
+
+def extract_browser_tabs(raw_nodes: Sequence[RawUIANode]) -> list[dict[str, Any]]:
+    """Extract lightweight top-bar browser TabItem titles (excluding in-page ARIA Document tabs)."""
+    in_doc: set[int] = set()
+    tabs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for node in raw_nodes:
+        if node.control_type == "Document" or (node.parent_raw_id is not None and node.parent_raw_id in in_doc):
+            in_doc.add(node.raw_id)
+            continue
+        if node.control_type == "TabItem" and node.name.strip():
+            clean_title = _MEM_SUFFIX_RE.sub("", node.name.strip()).strip()
+            if not clean_title or clean_title in seen:
+                continue
+            seen.add(clean_title)
+            tabs.append(
+                {
+                    "title": clean_title[:140],
+                    "is_focused": node.is_focused,
+                }
+            )
+    return tabs
+
+
+def should_keep_node(
+    node: RawUIANode,
+    *,
+    include_offscreen: bool = False,
+    extra_noise_classes: frozenset[str] = frozenset(),
+    content_only: bool = False,
+    in_document: bool = False,
+) -> bool:
+    if node.depth == 0:
+        return True
+    if not include_offscreen and node.is_offscreen:
+        return False
+    if node.bounds.is_empty():
+        return False
+    # Browser chrome stripping applies ONLY outside web Documents; in-page ARIA Tab/TabItem/ToolBar
+    # controls (e.g. YouTube channel Videos/Shorts/Playlists tabs) MUST be preserved!
+    if content_only and not in_document:
+        if node.control_type in BROWSER_CHROME_TYPES:
+            return False
+        if node.name.strip().lower() in BROWSER_CHROME_NAME_HINTS:
+            return False
+    if node.class_name in extra_noise_classes and not is_node_interactive(node):
+        return False
+    if is_node_interactive(node):
+        return True
+    if node.control_type in INFORMATIVE_TEXT_TYPES and bool(node.name or node.value):
+        return True
+    if node.is_focused and bool(node.name or node.automation_id or node.value):
+        return True
+    if node.control_type not in NOISE_CONTAINER_TYPES and bool(node.name):
+        return True
+    return False
+
+
+def prune_uia_nodes(
+    raw_nodes: Sequence[RawUIANode],
+    *,
+    reference_bounds: Rect,
+    max_elements: int = 180,
+    include_offscreen: bool = False,
+    extra_noise_classes: frozenset[str] = frozenset(),
+    content_only: bool = False,
+) -> list[UIElement]:
+    """Prune raw UIA tree into clean semantic UIElements with deterministic IDs & SoM numbers."""
+    raw_to_elem_id: dict[int, str] = {}
+    kept: list[UIElement] = []
+    seen_signatures: set[tuple[str, str, int, int, int, int]] = set()
+    in_document_ids: set[int] = set()
+    is_file_dialog = bool(raw_nodes and raw_nodes[0].class_name == "#32770")
+    items_view_ids: set[int] = set()
+    items_view_kept_children = 0
+    som_counter = 0
+
+    for node in raw_nodes:
+        if len(kept) >= max_elements:
+            break
+
+        # Track Document subtrees so in-page ARIA TabItems/ToolBars are never stripped by content_only
+        in_doc = node.parent_raw_id is not None and node.parent_raw_id in in_document_ids
+        if node.control_type == "Document" or in_doc:
+            in_document_ids.add(node.raw_id)
+
+        # Compact #32770 Open/Save File Dialogs: collapse noisy Items View file rows/columns
+        # so Save/Cancel/File name controls stay compact and never overflow to output.txt
+        if is_file_dialog:
+            in_items_view = node.parent_raw_id is not None and node.parent_raw_id in items_view_ids
+            is_items_view_root = (
+                node.control_type == "List" and node.name.strip().lower() == "items view"
+            ) or node.class_name == "UIItemsView"
+            if is_items_view_root:
+                items_view_ids.add(node.raw_id)
+            elif in_items_view:
+                items_view_ids.add(node.raw_id)
+                if node.control_type in ("Header", "HeaderItem", "Group", "Edit", "Text"):
+                    continue
+                if items_view_kept_children >= 3:
+                    continue
+                items_view_kept_children += 1
+
+        if not should_keep_node(
+            node,
+            include_offscreen=include_offscreen,
+            extra_noise_classes=extra_noise_classes,
+            content_only=content_only,
+            in_document=in_doc,
+        ):
+            continue
+
+        sig = (
+            node.control_type,
+            node.name,
+            node.bounds.left,
+            node.bounds.top,
+            node.bounds.right,
+            node.bounds.bottom,
+        )
+        if node.depth > 0 and sig in seen_signatures:
+            continue
+        seen_signatures.add(sig)
+
+        interactive = is_node_interactive(node)
+        som_id: int | None = None
+        if interactive and not node.is_offscreen and not node.bounds.is_empty():
+            som_counter += 1
+            som_id = som_counter
+
+        elem_id = f"e{len(kept) + 1}"
+        raw_to_elem_id[node.raw_id] = elem_id
+
+        parent_elem_id: str | None = None
+        if node.parent_raw_id is not None:
+            parent_elem_id = raw_to_elem_id.get(node.parent_raw_id)
+
+        center = Point(x=node.bounds.center_x, y=node.bounds.center_y)
+        norm_center = physical_to_normalized_point(center, reference_bounds)
+        norm_bounds = physical_to_normalized_rect(node.bounds, reference_bounds)
+
+        raw_val = (
+            "***"
+            if node.is_password
+            else (node.value[:240] if node.value is not None else None)
+        )
+        candidate = UIElement(
+            element_id=elem_id,
+            som_id=som_id,
+            name=node.name[:240],
+            control_type=node.control_type,
+            automation_id=node.automation_id[:120],
+            class_name=node.class_name[:120],
+            value=raw_val,
+            bounds=node.bounds,
+            normalized_bounds=norm_bounds,
+            center=center,
+            normalized_center=norm_center,
+            is_enabled=node.is_enabled,
+            is_offscreen=node.is_offscreen,
+            is_focused=node.is_focused,
+            is_password=node.is_password,
+            is_interactive=interactive,
+            patterns=node.patterns,
+            depth=node.depth,
+            parent_id=parent_elem_id,
+            hwnd=node.hwnd,
+            runtime_id=node.runtime_id,
+        )
+        if candidate.value is not None and candidate.value != "***" and is_sensitive_element(candidate):
+            candidate = candidate.model_copy(update={"value": "***"})
+        kept.append(candidate)
+
+    return kept
+
+
+def reproject_elements(
+    elements: Sequence[UIElement], reference_bounds: Rect
+) -> list[UIElement]:
+    """Recompute normalized_bounds & normalized_center against a final reference rectangle."""
+    out: list[UIElement] = []
+    for elem in elements:
+        out.append(
+            elem.model_copy(
+                update={
+                    "normalized_bounds": physical_to_normalized_rect(
+                        elem.bounds, reference_bounds
+                    ),
+                    "normalized_center": physical_to_normalized_point(
+                        elem.center, reference_bounds
+                    ),
+                }
+            )
+        )
+    return out
+
+
+def format_ui_tree_text(
+    elements: Sequence[UIElement], *, max_lines: int = 180
+) -> str:
+    """Format pruned elements into a compact LLM-readable tree with folded overflow summaries."""
+    lines: list[str] = []
+    for elem in elements[:max_lines]:
+        indent = "  " * min(elem.depth, 6)
+        som_tag = f"[#{elem.som_id}] " if elem.som_id is not None else ""
+        label = elem.name or elem.automation_id or "(unnamed)"
+        val_part = f' val="{elem.value}"' if elem.value is not None else ""
+        focus_part = " *FOCUSED*" if elem.is_focused else ""
+        disabled_part = " (disabled)" if not elem.is_enabled else ""
+        norm = elem.normalized_center
+        coord_part = f" @({norm.x},{norm.y})" if norm is not None else ""
+        pats = f" [{','.join(elem.patterns)}]" if elem.patterns else ""
+        lines.append(
+            f"{indent}{elem.element_id} {som_tag}{elem.control_type} \"{label}\"{val_part}{coord_part}{pats}{focus_part}{disabled_part}"
+        )
+    if len(elements) > max_lines:
+        omitted = elements[max_lines:]
+        interactive_omitted = sum(1 for e in omitted if e.is_interactive)
+        lines.append(
+            f"... ({len(omitted)} more elements folded, {interactive_omitted} interactive; use search_ui_elements or inspect_element)"
+        )
+    return "\n".join(lines)

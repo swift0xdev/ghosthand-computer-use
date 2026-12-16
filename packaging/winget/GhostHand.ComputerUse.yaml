@@ -1,0 +1,22 @@
+PackageIdentifier: GhostHand.ComputerUse
+PackageVersion: 0.9.0
+PackageName: GhostHand Computer Use
+Publisher: swift.dev (GhostHand Contributors)
+License: MIT
+ShortDescription: Native Windows 10 & 11 Computer-Use MCP server with COM UI Automation, 60 FPS Arctic Frost VisualFX HUD, WinRT OCR, Set-of-Mark vision, Chrome CDP, and 4 bundled Agent Skills.
+Moniker: ghosthand
+Tags:
+  - mcp
+  - computer-use
+  - windows
+  - automation
+  - ai-agents
+ManifestType: singleton
+ManifestVersion: 1.6.0
+Installers:
+  - Architecture: x64
+    InstallerType: portable
+    InstallerUrl: https://github.com/swift0xdev/ghosthand-computer-use/releases/download/v0.9.0/ghosthand-win-x64.zip
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    Commands:
+      - ghosthand

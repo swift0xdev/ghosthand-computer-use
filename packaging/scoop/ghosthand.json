@@ -1,0 +1,13 @@
+{
+  "version": "0.9.0",
+  "description": "Native Windows 10 & 11 Computer-Use MCP server for Antigravity (agy), OpenCode, Claude Code, ZCode, Freebuff, Cursor, Codex CLI, and any MCP client.",
+  "homepage": "https://github.com/swift0xdev/ghosthand-computer-use",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/swift0xdev/ghosthand-computer-use/releases/download/v0.9.0/ghosthand-win-x64.zip",
+      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "bin": "ghosthand.exe"
+}
