@@ -39,6 +39,7 @@ from ghosthand.types import (
     Point,
     Rect,
     UIStateSnapshot,
+    WindowInfo,
 )
 from ghosthand.uia.adapters import detect_app_family
 from ghosthand.uia.patterns import execute_element_pattern, read_element_text_pattern
@@ -189,7 +190,7 @@ class GhostHandRuntime:
         if ripple:
             self.visual_fx.trigger_click_ripple(phys.x, phys.y, button)
 
-    def choreograph_shortcut(self, keys: str) -> None:
+    def choreograph_shortcut(self, keys: str, *, fg: WindowInfo | None = None) -> None:
         """Locate the UI element or caret linked to a shortcut, glide cursor there, lock brackets & show keycap."""
         keycap = format_keycap_label(keys)
         self.visual_fx.trigger_keycap_toast(keycap)
@@ -197,7 +198,7 @@ class GhostHandRuntime:
             self.visual_fx.set_action_label(f"Key {keycap}")
             return
         try:
-            target = self.spatial.resolve_shortcut(keys)
+            target = self.spatial.resolve_shortcut(keys, fg=fg)
         except Exception:
             target = None
         if target is not None:
@@ -836,7 +837,8 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
     def press_keys(keys: str, hold_ms: int = 25) -> str:
         def _run() -> ActionResult:
             t0 = time.perf_counter()
-            rt.policy.check_window(get_foreground_window_info(), action="press_keys")
+            fg_win = get_foreground_window_info()
+            rt.policy.check_window(fg_win, action="press_keys")
             rt.policy.check_shortcut(keys)
 
             if rt.config.policy.dry_run:
@@ -848,7 +850,7 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                 )
 
             with rt.input_lock.acquire("press_keys"):
-                rt.choreograph_shortcut(keys)
+                rt.choreograph_shortcut(keys, fg=fg_win)
                 if "+" in keys:
                     pressed = rt.keyboard.press_chord(keys, hold_ms=hold_ms)
                     method = "sendinput.chord"

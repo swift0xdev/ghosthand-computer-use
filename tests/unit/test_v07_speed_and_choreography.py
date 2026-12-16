@@ -204,6 +204,7 @@ def test_uia_click_syncs_cursor_and_press_keys_tracks_shortcut_target() -> None:
     with (
         patch("ghosthand.mcp.tools.get_foreground_window_info", return_value=win),
         patch("ghosthand.mcp.tools.get_window_info", return_value=win),
+        patch("ghosthand.input.spatial_tracker.get_foreground_window_info", return_value=win),
         patch("ghosthand.mcp.tools.execute_element_pattern", return_value=(True, "uia.InvokePattern.Invoke")),
         patch.object(rt.mouse, "move_to") as mock_move,
         patch.object(rt.mouse, "scroll") as mock_scroll,
