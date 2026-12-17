@@ -4,6 +4,8 @@
 
 <br /><br />
 
+<img src="docs/assets/ghosthand-logo.jpg" alt="GhostHand Logo" width="112" />
+
 # GHOSTHAND
 
 **The only Windows Computer-Use MCP worth running.**
