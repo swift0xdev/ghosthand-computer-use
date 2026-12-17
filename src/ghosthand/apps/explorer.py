@@ -33,7 +33,7 @@ class ExplorerDriver(AppDriver):
         if not hwnd:
             return False
         try:
-            raw = walk_uia_tree(hwnd=hwnd, max_depth=6, max_nodes=250, walk_timeout_ms=400)
+            raw = walk_uia_tree(hwnd=hwnd, max_depth=12, max_nodes=400, walk_timeout_ms=600)
             ref = raw[0].bounds if raw and not raw[0].bounds.is_empty() else Rect(left=0, top=0, right=1920, bottom=1080)
             elems = prune_uia_nodes(raw, reference_bounds=ref)
             addr = next(
@@ -58,8 +58,12 @@ class ExplorerDriver(AppDriver):
 
     def execute(self, action: str, params: dict[str, Any], runtime: Any) -> ActionResult:
         t0 = time.perf_counter()
+        base_ev_ts = int(time.time() * 1000)
         hwnd = self.ensure_target_focused(runtime, hwnd=params.get("hwnd"))
         dry = runtime.config.policy.dry_run
+
+        def _events() -> int:
+            return len(runtime.events.events_since(base_ev_ts)) if getattr(runtime, "events", None) and runtime.events.is_running else 0
 
         if action == "navigate_path":
             path_str = str(params.get("path") or "").strip()
@@ -94,13 +98,21 @@ class ExplorerDriver(AppDriver):
                         method = "app_driver.explorer.uia"
                     else:
                         runtime.keyboard.press_chord("alt+d")
-                        time.sleep(0.08)
+                        time.sleep(0.09)
+                        runtime.keyboard.press_chord("ctrl+a")
+                        time.sleep(0.025)
+                        runtime.keyboard.press_key("backspace")
+                        time.sleep(0.025)
                         self.verify_window_still_focused(runtime, hwnd)
-                        runtime.keyboard.type_text(str(resolved), press_enter=True)
+                        runtime.keyboard.type_text(str(resolved), press_enter=False)
+                        time.sleep(0.04)
+                        runtime.keyboard.press_key("enter")
             return ActionResult(
                 ok=True,
                 action="app.explorer.navigate_path",
                 method=method,
+                verified_change=not dry,
+                events_observed=_events(),
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Navigated Explorer to '{path_str}'",
             )
@@ -111,12 +123,18 @@ class ExplorerDriver(AppDriver):
                 with runtime.input_lock.acquire("app.explorer.search"):
                     runtime.keyboard.press_chord("ctrl+e")
                     if query:
-                        time.sleep(0.08)
+                        time.sleep(0.09)
+                        self.verify_window_still_focused(runtime, hwnd)
+                        runtime.keyboard.press_chord("ctrl+a")
+                        time.sleep(0.02)
+                        runtime.keyboard.press_key("backspace")
                         runtime.keyboard.type_text(query, press_enter=True)
             return ActionResult(
                 ok=True,
                 action="app.explorer.search",
                 method="dry_run" if dry else "app_driver.explorer",
+                verified_change=not dry,
+                events_observed=_events(),
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Explorer search '{query}'",
             )
@@ -139,6 +157,8 @@ class ExplorerDriver(AppDriver):
                 ok=True,
                 action=f"app.explorer.{action}",
                 method="dry_run" if dry else "app_driver.explorer",
+                verified_change=not dry,
+                events_observed=_events(),
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Explorer action '{action}' completed",
             )

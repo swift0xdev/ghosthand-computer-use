@@ -168,6 +168,8 @@ class WorkflowEngine:
             self._rt.policy.check_window(get_window_info(step.hwnd), action="workflow.focus_window")
             if not self._rt.config.policy.dry_run:
                 win_focus_window(step.hwnd)
+                if hasattr(self._rt.observer, "invalidate_uia_cache"):
+                    self._rt.observer.invalidate_uia_cache()
             return None, None, f"Focused hwnd={step.hwnd}"
 
         if step.action == "wait_for_window":
@@ -217,10 +219,11 @@ class WorkflowEngine:
             if not self._rt.config.policy.dry_run:
                 with self._rt.input_lock.acquire("workflow.click"):
                     used_uia = False
-                    try:
-                        used_uia, _ = execute_element_pattern(elem, "invoke")
-                    except Exception:
-                        used_uia = False
+                    if elem.control_type not in ("Edit", "ComboBox", "Document"):
+                        try:
+                            used_uia, _ = execute_element_pattern(elem, "invoke")
+                        except Exception:
+                            used_uia = False
                     if not used_uia:
                         self._rt.mouse.click(
                             elem.center.x,
@@ -228,6 +231,8 @@ class WorkflowEngine:
                             smooth=self._rt.config.input.smooth_mouse,
                             duration_ms=self._rt.config.input.mouse_duration_ms,
                         )
+                if hasattr(self._rt.observer, "invalidate_uia_cache"):
+                    self._rt.observer.invalidate_uia_cache()
             return sid, elem.element_id, f"Clicked {elem.element_id}"
 
         if step.action == "type_text":
@@ -235,6 +240,8 @@ class WorkflowEngine:
             if not self._rt.config.policy.dry_run and step.text is not None:
                 with self._rt.input_lock.acquire("workflow.type_text"):
                     self._rt.keyboard.type_text(step.text, press_enter=step.press_enter)
+                if hasattr(self._rt.observer, "invalidate_uia_cache"):
+                    self._rt.observer.invalidate_uia_cache()
             return None, None, f"Typed {len(step.text or '')} chars"
 
         if step.action == "press_keys":
@@ -248,6 +255,8 @@ class WorkflowEngine:
                         self._rt.keyboard.press_chord(step.keys)
                     else:
                         self._rt.keyboard.press_key(step.keys)
+                if hasattr(self._rt.observer, "invalidate_uia_cache"):
+                    self._rt.observer.invalidate_uia_cache()
             return None, None, f"Pressed {step.keys}"
 
         if step.action == "wait_for_idle":

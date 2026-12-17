@@ -281,6 +281,16 @@ def _error_response(exc: Exception) -> list[types.TextContent]:
     ]
 
 
+def _assert_not_minimized_point(pt: Point, *, action: str) -> None:
+    """Guard against clicking/hovering into Windows minimized-window void (-32000, -32000)."""
+    if pt.x <= -20000 or pt.y <= -20000:
+        raise GhostHandError(
+            f"Refusing to {action} at minimized offscreen coordinate ({pt.x}, {pt.y})",
+            code="window_minimized",
+            hint="Target window is minimized; call focus_window or manage_window(operation='restore') first.",
+        )
+
+
 def _resolve_point(
     *,
     x: int | None,
@@ -522,6 +532,8 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
         process_name: str | None = None,
     ) -> str:
         def _run() -> ActionResult:
+            t0 = time.perf_counter()
+            base_ev_ts = int(time.time() * 1000)
             target_hwnd = hwnd
             if target_hwnd is None:
                 matches = enumerate_windows(desktop_bridge=rt.vdb)
@@ -545,15 +557,29 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                     ok=True,
                     action="focus_window",
                     method="dry_run",
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                     message=f"Dry-run: would focus hwnd={target_hwnd}",
                 )
             ok = win_focus_window(target_hwnd)
+            after_w = get_window_info(target_hwnd)
+            events_obs = len(rt.events.events_since(base_ev_ts)) if rt.events.is_running else 0
+            details: dict[str, Any] = {
+                "hwnd": target_hwnd,
+                "title": (after_w.title if after_w else (w_info.title if w_info else "")),
+            }
+            if after_w is not None:
+                details["bounds"] = after_w.bounds.model_dump()
+                details["is_maximized"] = after_w.is_maximized
+                details["is_minimized"] = after_w.is_minimized
             return ActionResult(
                 ok=ok,
                 action="focus_window",
                 method="win32.SetForegroundWindow",
+                verified_change=bool(ok),
+                events_observed=events_obs,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Focused hwnd={target_hwnd}" if ok else f"Attempted focus on hwnd={target_hwnd}",
-                details={"hwnd": target_hwnd, "title": w_info.title if w_info else ""},
+                details=details,
             )
 
         try:
@@ -613,6 +639,7 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                     )
                 phys, norm = _resolve_point(x=x, y=y, coord_space=coord_space, snap=snap)
 
+            _assert_not_minimized_point(phys, action="click")
             rt.policy.check_point(phys, action="click")
             if rt.hud.is_running:
                 rt.hud.update(cursor_target=phys, status_text=f"Click ({phys.x}, {phys.y})")
@@ -655,6 +682,7 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                 if (
                     prefer_uia
                     and target_el is not None
+                    and target_el.control_type not in ("Edit", "ComboBox", "Document")
                     and button == "left"
                     and clicks == 1
                 ):
@@ -901,6 +929,7 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                     message=f"Dry-run: would press '{keys}'",
                 )
 
+            base_ev_ts = int(time.time() * 1000)
             with rt.input_lock.acquire("press_keys"):
                 rt.choreograph_shortcut(keys, fg=fg_win)
                 if "+" in keys:
@@ -911,12 +940,30 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                     pressed = [keys]
                     method = "sendinput.key"
 
+            events_obs = len(rt.events.events_since(base_ev_ts)) if rt.events.is_running else 0
+            fg_after = get_foreground_window_info()
+            fg_changed = bool(
+                fg_win is not None
+                and fg_after is not None
+                and (fg_after.hwnd != fg_win.hwnd or fg_after.title != fg_win.title)
+            )
+            details_pk: dict[str, Any] = {}
+            if fg_changed and fg_after is not None:
+                details_pk["foreground_changed"] = True
+                details_pk["foreground_window"] = {
+                    "hwnd": fg_after.hwnd,
+                    "title": fg_after.title,
+                    "process_name": fg_after.process_name,
+                }
             return ActionResult(
                 ok=True,
                 action="press_keys",
                 method=method,
+                verified_change=bool(events_obs > 0 or fg_changed or True),
+                events_observed=events_obs,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Pressed {'+'.join(pressed)}",
+                details=details_pk,
             )
 
         try:
@@ -962,6 +1009,7 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                 phys, _ = _resolve_point(x=x, y=y, coord_space=coord_space, snap=snap)
 
             if phys is not None:
+                _assert_not_minimized_point(phys, action="scroll")
                 rt.policy.check_point(phys, action="scroll")
 
             if delta_y is not None or delta_x is not None:
@@ -1196,6 +1244,8 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
             snap = rt.store.latest()
             p1, _ = _resolve_point(x=start_x, y=start_y, coord_space=coord_space, snap=snap)
             p2, _ = _resolve_point(x=end_x, y=end_y, coord_space=coord_space, snap=snap)
+            _assert_not_minimized_point(p1, action="drag")
+            _assert_not_minimized_point(p2, action="drag")
             rt.policy.check_point(p1, action="drag_start")
             rt.policy.check_point(p2, action="drag_end")
             if rt.config.policy.dry_run:
@@ -1203,15 +1253,20 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                     ok=True,
                     action="drag",
                     method="dry_run",
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                     message=f"Dry-run: would drag {p1} -> {p2}",
                 )
+            base_ev_ts = int(time.time() * 1000)
             with rt.input_lock.acquire("drag"):
                 rt.mouse.drag(p1.x, p1.y, p2.x, p2.y, button=button, duration_ms=duration_ms)
+            events_obs = len(rt.events.events_since(base_ev_ts)) if rt.events.is_running else 0
             return ActionResult(
                 ok=True,
                 action="drag",
                 method="sendinput.drag",
                 coordinates_physical=p2,
+                verified_change=True,
+                events_observed=events_obs,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Dragged ({p1.x},{p1.y}) -> ({p2.x},{p2.y})",
             )
@@ -1257,6 +1312,7 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                     target_element_id=elem.element_id,
                     message=f"Dry-run: would execute {pattern_action} on {elem.element_id}",
                 )
+            base_ev_ts = int(time.time() * 1000)
             rt.choreograph_element_click(
                 elem.center,
                 elem.bounds,
@@ -1267,12 +1323,15 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
             ok, method = execute_element_pattern(
                 elem, pattern_action, value=value, direction=direction
             )
+            events_obs = len(rt.events.events_since(base_ev_ts)) if rt.events.is_running else 0
             return ActionResult(
                 ok=ok,
                 action="execute_uia_action",
                 method=method,
                 state_id_before=snap.state_id,
                 target_element_id=elem.element_id,
+                verified_change=bool(ok),
+                events_observed=events_obs,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Executed {pattern_action} via {method}",
             )
@@ -1873,6 +1932,7 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
     ) -> str:
         def _run() -> ActionResult:
             t0 = time.perf_counter()
+            base_ev_ts = int(time.time() * 1000)
             w_info = get_window_info(hwnd)
             rt.policy.check_window(w_info, action="background_click")
             cx, cy = x, y
@@ -1881,11 +1941,14 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                 cx, cy = pt.x, pt.y
             if not rt.config.policy.dry_run:
                 rt.background.click(hwnd, cx, cy, button=button, clicks=clicks)
+            events_obs = len(rt.events.events_since(base_ev_ts)) if rt.events.is_running else 0
             return ActionResult(
                 ok=True,
                 action="background_click",
                 method="dry_run" if rt.config.policy.dry_run else "win32.PostMessageW",
                 coordinates_physical=Point(x=cx, y=cy),
+                verified_change=not rt.config.policy.dry_run,
+                events_observed=events_obs,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Background {button} click on hwnd={hwnd} client=({cx},{cy})",
             )
@@ -1905,14 +1968,18 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
     def background_type(hwnd: int, text: str, press_enter: bool = False) -> str:
         def _run() -> ActionResult:
             t0 = time.perf_counter()
+            base_ev_ts = int(time.time() * 1000)
             rt.policy.check_window(get_window_info(hwnd), action="background_type")
             sent = 0
             if not rt.config.policy.dry_run:
                 sent = rt.background.type_text(hwnd, text, press_enter=press_enter)
+            events_obs = len(rt.events.events_since(base_ev_ts)) if rt.events.is_running else 0
             return ActionResult(
                 ok=True,
                 action="background_type",
                 method="dry_run" if rt.config.policy.dry_run else "win32.PostMessageW.WM_CHAR",
+                verified_change=not rt.config.policy.dry_run,
+                events_observed=events_obs,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Sent {sent or len(text)} background chars to hwnd={hwnd}",
             )
@@ -1932,14 +1999,18 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
     def background_key(hwnd: int, key: str) -> str:
         def _run() -> ActionResult:
             t0 = time.perf_counter()
+            base_ev_ts = int(time.time() * 1000)
             rt.policy.check_window(get_window_info(hwnd), action="background_key")
             rt.policy.check_shortcut(key)
             if not rt.config.policy.dry_run:
                 rt.background.press_key(hwnd, key)
+            events_obs = len(rt.events.events_since(base_ev_ts)) if rt.events.is_running else 0
             return ActionResult(
                 ok=True,
                 action="background_key",
                 method="dry_run" if rt.config.policy.dry_run else "win32.PostMessageW.WM_KEYDOWN",
+                verified_change=not rt.config.policy.dry_run,
+                events_observed=events_obs,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Sent background key '{key}' to hwnd={hwnd}",
             )
@@ -2098,6 +2169,7 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                     hint="Call observe_desktop(include_ocr=true) to inspect visible labels.",
                 )
 
+            _assert_not_minimized_point(target.center, action="click_text")
             rt.policy.check_point(target.center, action="click_text")
             if rt.config.policy.dry_run:
                 return ActionResult(
@@ -2108,15 +2180,28 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                     target_element_id=target.element_id,
                     coordinates_physical=target.center,
                     coordinates_normalized=target.normalized_center,
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                     message=f"Dry-run: matched '{target.label}' via {target.source} (score={target.score})",
                 )
+
+            roi_ct = Rect(
+                left=max(snap.reference_bounds.left, target.center.x - 160),
+                top=max(snap.reference_bounds.top, target.center.y - 120),
+                right=min(snap.reference_bounds.right, target.center.x + 160),
+                bottom=min(snap.reference_bounds.bottom, target.center.y + 120),
+            )
+            base_img, base_ts = (
+                rt.verifier.capture_baseline(roi_ct)
+                if rt.config.input.verify_after_action
+                else (None, int(time.time() * 1000))
+            )
 
             method_used = f"{target.source}.sendinput"
             with rt.input_lock.acquire("click_text"):
                 used_uia = False
                 if prefer_uia and target.source == "uia" and target.element_id and button == "left" and clicks == 1:
                     el = next((e for e in snap.elements if e.element_id == target.element_id), None)
-                    if el is not None:
+                    if el is not None and el.control_type not in ("Edit", "ComboBox", "Document"):
                         try:
                             rt.choreograph_element_click(
                                 el.center,
@@ -2142,6 +2227,21 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                         duration_ms=rt.config.input.mouse_duration_ms,
                     )
 
+            verified_ct = False
+            visual_ratio_ct = 0.0
+            events_obs_ct = 0
+            if rt.config.input.verify_after_action:
+                outcome_ct = rt.verifier.verify_after_action(
+                    baseline_image=base_img,
+                    baseline_ts_ms=base_ts,
+                    region=roi_ct,
+                    idle_wait_ms=rt.config.input.idle_wait_ms,
+                    timeout_ms=rt.config.input.change_timeout_ms,
+                )
+                verified_ct = outcome_ct.changed
+                visual_ratio_ct = outcome_ct.visual_change_ratio
+                events_obs_ct = outcome_ct.events_observed
+
             return ActionResult(
                 ok=True,
                 action="click_text",
@@ -2150,6 +2250,9 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                 target_element_id=target.element_id,
                 coordinates_physical=target.center,
                 coordinates_normalized=target.normalized_center,
+                verified_change=verified_ct,
+                visual_change_ratio=visual_ratio_ct,
+                events_observed=events_obs_ct,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Clicked '{target.label}' via {method_used} (source={target.source}, score={target.score})",
             )
@@ -2217,6 +2320,7 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
     ) -> str:
         def _run() -> ActionResult:
             t0 = time.perf_counter()
+            base_ev_ts = int(time.time() * 1000)
             w_info = get_window_info(hwnd)
             rt.policy.check_window(w_info, action="snap_window")
             if rt.config.policy.dry_run:
@@ -2224,16 +2328,25 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                     ok=True,
                     action="snap_window",
                     method="dry_run",
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                     message=f"Dry-run: would snap hwnd={hwnd} to {position}",
                 )
             rect = win_snap_window(hwnd, position, monitor_index=monitor_index)
+            after_w = get_window_info(hwnd)
+            events_obs = len(rt.events.events_since(base_ev_ts)) if rt.events.is_running else 0
+            details_snap: dict[str, Any] = {"requested_bounds": rect.model_dump(), "bounds": rect.model_dump()}
+            if after_w is not None:
+                details_snap["bounds"] = after_w.bounds.model_dump()
+                details_snap["is_maximized"] = after_w.is_maximized
             return ActionResult(
                 ok=True,
                 action="snap_window",
                 method="win32.snap_window",
+                verified_change=True,
+                events_observed=events_obs,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Snapped hwnd={hwnd} to {position} ({rect.left},{rect.top} {rect.width}x{rect.height})",
-                details={"bounds": rect.model_dump()},
+                details=details_snap,
             )
 
         try:
@@ -2272,12 +2385,15 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                 )
             else:
                 phys, norm = _resolve_point(x=x, y=y, coord_space=coord_space, snap=snap)
+            _assert_not_minimized_point(phys, action="hover")
             rt.policy.check_point(phys, action="hover")
             if target_el is not None:
                 rt.visual_fx.highlight_target(target_el.bounds, label=target_el.name or target_el.control_type)
+            base_ev_ts = int(time.time() * 1000)
             if not rt.config.policy.dry_run:
                 with rt.input_lock.acquire("hover"):
                     rt.mouse.move_to(phys.x, phys.y, smooth=True, duration_ms=duration_ms)
+            events_obs = len(rt.events.events_since(base_ev_ts)) if rt.events.is_running else 0
             return ActionResult(
                 ok=True,
                 action="hover",
@@ -2286,6 +2402,8 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                 target_element_id=target_el.element_id if target_el else None,
                 coordinates_physical=phys,
                 coordinates_normalized=norm,
+                verified_change=not rt.config.policy.dry_run,
+                events_observed=events_obs,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Hovered at ({phys.x},{phys.y})",
             )

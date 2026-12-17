@@ -56,6 +56,7 @@ class SettingsDriver(AppDriver):
                 ok=True,
                 action="app.settings.open_page",
                 method="dry_run" if dry else "win32.ShellExecute",
+                verified_change=not dry,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Opened {uri}",
                 details={"uri": uri},

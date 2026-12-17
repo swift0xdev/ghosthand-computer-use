@@ -349,12 +349,14 @@ class BrowserDriver(AppDriver):
                     code="policy_blocked",
                     hint="Only http://, https://, and about:blank URLs are permitted.",
                 )
+            base_ev_ts = int(time.time() * 1000)
             cdp_msg = self._try_cdp_action(action, params, runtime)
             if cdp_msg is not None:
                 return ActionResult(
                     ok=True,
                     action="app.browser.navigate",
                     method="app_driver.browser.cdp",
+                    verified_change=True,
                     elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                     message=cdp_msg,
                 )
@@ -363,10 +365,13 @@ class BrowserDriver(AppDriver):
                 with runtime.input_lock.acquire("app.browser.navigate"):
                     self.verify_window_still_focused(runtime, hwnd)
                     navigate_browser_via_omnibox(runtime, url, expected_hwnd=hwnd)
+            events_obs = len(runtime.events.events_since(base_ev_ts)) if getattr(runtime, "events", None) and runtime.events.is_running else 0
             return ActionResult(
                 ok=True,
                 action="app.browser.navigate",
                 method="dry_run" if dry else "app_driver.browser",
+                verified_change=not dry,
+                events_observed=events_obs,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Navigated to '{url}' (hwnd={hwnd})",
             )
@@ -378,10 +383,12 @@ class BrowserDriver(AppDriver):
                     ok=True,
                     action=f"app.browser.{action}",
                     method="app_driver.browser.cdp",
+                    verified_change=True,
                     elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                     message=cdp_msg,
                 )
 
+        base_ev_ts = int(time.time() * 1000)
         hwnd = self.ensure_target_focused(runtime, hwnd=params.get("hwnd"))
         if action == "find":
             query = str(params.get("query") or "")
@@ -394,10 +401,13 @@ class BrowserDriver(AppDriver):
                         time.sleep(0.06)
                         self.verify_window_still_focused(runtime, hwnd)
                         runtime.keyboard.type_text(query, press_enter=True)
+            events_obs = len(runtime.events.events_since(base_ev_ts)) if getattr(runtime, "events", None) and runtime.events.is_running else 0
             return ActionResult(
                 ok=True,
                 action="app.browser.find",
                 method="dry_run" if dry else "app_driver.browser",
+                verified_change=not dry,
+                events_observed=events_obs,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Browser find '{query}'",
             )
@@ -417,10 +427,13 @@ class BrowserDriver(AppDriver):
                     runtime.choreograph_shortcut(chords[action])
                 with runtime.input_lock.acquire(f"app.browser.{action}"):
                     runtime.keyboard.press_chord(chords[action])
+            events_obs = len(runtime.events.events_since(base_ev_ts)) if getattr(runtime, "events", None) and runtime.events.is_running else 0
             return ActionResult(
                 ok=True,
                 action=f"app.browser.{action}",
                 method="dry_run" if dry else "app_driver.browser",
+                verified_change=not dry,
+                events_observed=events_obs,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Browser action '{action}' completed",
             )

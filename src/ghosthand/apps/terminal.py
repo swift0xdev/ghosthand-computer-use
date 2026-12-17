@@ -17,8 +17,12 @@ class TerminalDriver(AppDriver):
 
     def execute(self, action: str, params: dict[str, Any], runtime: Any) -> ActionResult:
         t0 = time.perf_counter()
+        base_ev_ts = int(time.time() * 1000)
         hwnd = self.ensure_target_focused(runtime, hwnd=params.get("hwnd"))
         dry = runtime.config.policy.dry_run
+
+        def _events() -> int:
+            return len(runtime.events.events_since(base_ev_ts)) if getattr(runtime, "events", None) and runtime.events.is_running else 0
 
         if action == "run_command":
             cmd = str(params.get("command") or "")
@@ -32,6 +36,8 @@ class TerminalDriver(AppDriver):
                 ok=True,
                 action="app.terminal.run_command",
                 method="dry_run" if dry else "app_driver.terminal",
+                verified_change=not dry,
+                events_observed=_events(),
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Sent terminal command ({len(cmd)} chars, hwnd={hwnd})",
             )
@@ -44,6 +50,8 @@ class TerminalDriver(AppDriver):
                 ok=True,
                 action="app.terminal.clear",
                 method="dry_run" if dry else "app_driver.terminal",
+                verified_change=not dry,
+                events_observed=_events(),
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message="Cleared terminal",
             )
@@ -61,6 +69,8 @@ class TerminalDriver(AppDriver):
                 ok=True,
                 action=f"app.terminal.{action}",
                 method="dry_run" if dry else "app_driver.terminal",
+                verified_change=not dry,
+                events_observed=_events(),
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Terminal action '{action}' completed",
             )

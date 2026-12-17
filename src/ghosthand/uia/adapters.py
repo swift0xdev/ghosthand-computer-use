@@ -57,11 +57,25 @@ _ADAPTERS: dict[str, AppAdapterProfile] = {
     "explorer": AppAdapterProfile(
         family="explorer",
         noise_classes=frozenset({"ShellTabWindowClass", "DUIViewWndClassName"}),
-        recommended_max_depth=12,
+        recommended_max_depth=14,
         prefers_cdp=False,
         address_bar_shortcut="alt+d",
         search_shortcut="ctrl+e",
-        notes="Windows Explorer shell window.",
+        notes="Windows Explorer shell window (Win10 & Win11 tabbed).",
+    ),
+    "qt": AppAdapterProfile(
+        family="qt",
+        noise_classes=frozenset({"QWidget"}),
+        recommended_max_depth=14,
+        prefers_cdp=False,
+        notes="Qt desktop app (OBS, Blender, Telegram, Wireshark, VLC); combine UIA with OCR/vision when custom canvas is active.",
+    ),
+    "java": AppAdapterProfile(
+        family="java",
+        noise_classes=frozenset(),
+        recommended_max_depth=14,
+        prefers_cdp=False,
+        notes="Java / JetBrains Swing/AWT app; prefer hardware clicks and OCR fallback if Access Bridge is sparse.",
     ),
     "win32": AppAdapterProfile(
         family="win32",
@@ -72,9 +86,32 @@ _ADAPTERS: dict[str, AppAdapterProfile] = {
     ),
 }
 
-_CHROMIUM_PROCS = frozenset({"chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe"})
+_CHROMIUM_PROCS = frozenset({"chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "arc.exe"})
 _ELECTRON_PROCS = frozenset(
-    {"code.exe", "cursor.exe", "windsurf.exe", "discord.exe", "slack.exe", "obsidian.exe", "electron.exe"}
+    {
+        "code.exe",
+        "cursor.exe",
+        "windsurf.exe",
+        "antigravity.exe",
+        "discord.exe",
+        "slack.exe",
+        "obsidian.exe",
+        "notion.exe",
+        "spotify.exe",
+        "figma.exe",
+        "ms-teams.exe",
+        "electron.exe",
+    }
+)
+_QT_PROCS = frozenset({"obs64.exe", "wireshark.exe", "telegram.exe", "vlc.exe", "qbittorrent.exe"})
+_JAVA_PROCS = frozenset({"idea64.exe", "pycharm64.exe", "webstorm64.exe", "studio64.exe", "clion64.exe", "rider64.exe"})
+_WINUI3_MSIX_HINTS = (
+    "microsoft.windowsnotepad",
+    "microsoft.paint",
+    "microsoft.windowscalculator",
+    "microsoft.windowsterminal",
+    "microsoft.screensketch",
+    "microsoft.windows.photos",
 )
 
 
@@ -97,11 +134,15 @@ def detect_app_family(window: WindowInfo | None) -> AppAdapterProfile:
         "winui" in cls
         or "applicationframewindow" in cls
         or "desktopwindowxamlsource" in cls
-        or "microsoft.windowsnotepad" in exe_low
+        or any(h in exe_low for h in _WINUI3_MSIX_HINTS)
     ):
         return _ADAPTERS["winui3"]
     if cls.startswith("hwndwrapper["):
         return _ADAPTERS["wpf"]
+    if proc in _QT_PROCS or cls.startswith(("qt5qwindow", "qt6qwindow")):
+        return _ADAPTERS["qt"]
+    if proc in _JAVA_PROCS or "sunawtframe" in cls:
+        return _ADAPTERS["java"]
     return _ADAPTERS["win32"]
 
 

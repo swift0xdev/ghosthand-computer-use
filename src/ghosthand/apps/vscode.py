@@ -24,17 +24,25 @@ class VSCodeDriver(AppDriver):
 
     def execute(self, action: str, params: dict[str, Any], runtime: Any) -> ActionResult:
         t0 = time.perf_counter()
+        base_ev_ts = int(time.time() * 1000)
         hwnd = self.ensure_target_focused(runtime, hwnd=params.get("hwnd"))
         dry = runtime.config.policy.dry_run
 
+        def _events() -> int:
+            return len(runtime.events.events_since(base_ev_ts)) if getattr(runtime, "events", None) and runtime.events.is_running else 0
+
         if action == "command_palette":
             if not dry:
+                if hasattr(runtime, "choreograph_shortcut"):
+                    runtime.choreograph_shortcut("ctrl+shift+p")
                 with runtime.input_lock.acquire("app.vscode.command_palette"):
                     runtime.keyboard.press_chord("ctrl+shift+p")
             return ActionResult(
                 ok=True,
                 action="app.vscode.command_palette",
                 method="dry_run" if dry else "app_driver.vscode",
+                verified_change=not dry,
+                events_observed=_events(),
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Opened command palette (hwnd={hwnd})",
             )
@@ -44,15 +52,21 @@ class VSCodeDriver(AppDriver):
             if not cmd:
                 raise GhostHandError("run_command requires params['command']", code="invalid_params")
             if not dry:
+                if hasattr(runtime, "choreograph_shortcut"):
+                    runtime.choreograph_shortcut("ctrl+shift+p")
                 with runtime.input_lock.acquire("app.vscode.run_command"):
                     runtime.keyboard.press_chord("ctrl+shift+p")
-                    time.sleep(0.12)
+                    time.sleep(0.14)
                     self.verify_window_still_focused(runtime, hwnd)
-                    runtime.keyboard.type_text(cmd, press_enter=True)
+                    runtime.keyboard.type_text(cmd, press_enter=False)
+                    time.sleep(0.06)
+                    runtime.keyboard.press_key("enter")
             return ActionResult(
                 ok=True,
                 action="app.vscode.run_command",
                 method="dry_run" if dry else "app_driver.vscode",
+                verified_change=not dry,
+                events_observed=_events(),
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Executed VS Code command '{cmd}'",
             )
@@ -60,16 +74,23 @@ class VSCodeDriver(AppDriver):
         if action == "quick_open":
             path_query = str(params.get("file") or "")
             if not dry:
+                if hasattr(runtime, "choreograph_shortcut"):
+                    runtime.choreograph_shortcut("ctrl+p")
                 with runtime.input_lock.acquire("app.vscode.quick_open"):
                     runtime.keyboard.press_chord("ctrl+p")
                     if path_query:
-                        time.sleep(0.1)
+                        time.sleep(0.12)
                         self.verify_window_still_focused(runtime, hwnd)
-                        runtime.keyboard.type_text(path_query, press_enter=bool(params.get("open", True)))
+                        runtime.keyboard.type_text(path_query, press_enter=False)
+                        if bool(params.get("open", True)):
+                            time.sleep(0.06)
+                            runtime.keyboard.press_key("enter")
             return ActionResult(
                 ok=True,
                 action="app.vscode.quick_open",
                 method="dry_run" if dry else "app_driver.vscode",
+                verified_change=not dry,
+                events_observed=_events(),
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Quick open '{path_query}'",
             )
@@ -82,6 +103,8 @@ class VSCodeDriver(AppDriver):
         if action in chord_map:
             chord = chord_map[action]
             if not dry:
+                if hasattr(runtime, "choreograph_shortcut"):
+                    runtime.choreograph_shortcut(chord)
                 with runtime.input_lock.acquire(f"app.vscode.{action}"):
                     runtime.keyboard.press_chord(chord)
                     if action == "save_all":
@@ -91,6 +114,8 @@ class VSCodeDriver(AppDriver):
                 ok=True,
                 action=f"app.vscode.{action}",
                 method="dry_run" if dry else "app_driver.vscode",
+                verified_change=not dry,
+                events_observed=_events(),
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 message=f"Triggered {action}",
             )

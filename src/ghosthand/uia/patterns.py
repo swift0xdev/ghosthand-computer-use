@@ -26,18 +26,22 @@ def _locate_element(uia: Any, uia_mod: Any, elem: UIElement) -> Any:
     root = None
     if elem.hwnd and api.user32.IsWindow(elem.hwnd):
         root = uia.ElementFromHandle(elem.hwnd)
-    if root is None:
+    if not root:
         fg = int(api.user32.GetForegroundWindow() or 0)
         if fg and api.user32.IsWindow(fg):
             root = uia.ElementFromHandle(fg)
-    if root is None:
+    if not root:
         root = uia.GetRootElement()
+    if not root:
+        return None
 
+    # Use bool(found) rather than `found is not None` because comtypes returns
+    # non-None NULL POINTER(IUIAutomationElement) objects when FindFirst finds nothing.
     if elem.runtime_id:
         try:
             cond = uia.CreatePropertyCondition(30000, list(elem.runtime_id))
             found = root.FindFirst(uia_mod.TreeScope_Subtree, cond)
-            if found is not None:
+            if found:
                 return found
         except Exception:
             pass
@@ -46,7 +50,7 @@ def _locate_element(uia: Any, uia_mod: Any, elem: UIElement) -> Any:
         try:
             cond = uia.CreatePropertyCondition(30011, elem.automation_id)
             found = root.FindFirst(uia_mod.TreeScope_Subtree, cond)
-            if found is not None:
+            if found:
                 return found
         except Exception:
             pass
@@ -55,7 +59,7 @@ def _locate_element(uia: Any, uia_mod: Any, elem: UIElement) -> Any:
         try:
             cond = uia.CreatePropertyCondition(30005, elem.name)
             found = root.FindFirst(uia_mod.TreeScope_Subtree, cond)
-            if found is not None:
+            if found:
                 return found
         except Exception:
             pass
@@ -63,7 +67,7 @@ def _locate_element(uia: Any, uia_mod: Any, elem: UIElement) -> Any:
     try:
         pt = api.POINT(elem.center.x, elem.center.y)
         found = uia.ElementFromPoint(pt)
-        if found is not None:
+        if found:
             return found
     except Exception:
         pass
@@ -84,7 +88,7 @@ def execute_element_pattern(
 
     def _run(uia: Any, uia_mod: Any) -> tuple[bool, str]:
         target = _locate_element(uia, uia_mod, elem)
-        if target is None:
+        if not target:
             raise ElementNotFoundError(
                 f"Element {elem.element_id} ('{elem.name}') could not be re-acquired via UIA",
                 hint="Re-observe desktop or fall back to coordinate click.",
@@ -191,7 +195,7 @@ def read_element_text_pattern(
 
     def _read(uia: Any, uia_mod: Any) -> tuple[str, str]:
         target = _locate_element(uia, uia_mod, elem)
-        if target is None:
+        if not target:
             raise ElementNotFoundError(
                 f"Element {elem.element_id} ('{elem.name}') could not be re-acquired via UIA"
             )
