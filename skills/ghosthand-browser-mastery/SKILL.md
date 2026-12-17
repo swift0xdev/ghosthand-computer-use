@@ -112,10 +112,11 @@ Real-world websites frequently stack blocking overlays over content:
 | Quick keyboard search shortcut | Press `/` (GitHub, YouTube, Reddit) or `ctrl+k` (Docs, Slack, Discord, Notion) → verify search input opened → `type_text(..., press_enter=True)` | GhostHand's Spatial Tracker glides cursor straight to the search trigger |
 
 ### Precision Scrolling Rules
-- **Always aim the cursor inside the scrollable pane**, NOT over a left filter sidebar, sticky header, or empty margin!
-  - Good default on maximized web pages: `x=500, y=580, coord_space="normalized"` (center of main content area).
+- **Always aim the cursor inside a neutral gutter of the scrollable pane**, NOT over a left sidebar, sticky header, or interactive usernames/links that trigger hover profile cards (X.com, GitHub, Reddit, LinkedIn)!
+  - Good default on maximized web feeds: `x=615, y=580, coord_space="normalized"` (neutral right-side feed gutter avoids accidental hover cards).
 - **Use smooth, calibrated scroll amounts**:
-  - At **125%–150% Windows DPI** (120–144 DPI) on Chromium: `amount=3` or `amount=4` scrolls roughly **half a viewport** gently (ideal when inspecting top items), whereas `amount=7` jumps roughly a **full viewport**.
+  - At **125%–150% Windows DPI** (120–144 DPI) on Chromium: `amount=4` or `amount=5` scrolls roughly **half a viewport** cleanly on media-heavy feeds (X.com, GitHub, YouTube) without overshooting tall cards, whereas `amount=7` jumps roughly a **full viewport**.
+  - On heavy SPAs (X.com, Notion, Gmail), prefer `{"op": "wait_until_gone", "query": "Loading", "timeout_ms": 5000}` or `{"op": "wait_for_element", "query": "...", "timeout_ms": 5000}` inside `act_batch` instead of blind 3-second `wait_ms` sleeps!
   - Long page jump: chain 2–3 scrolls in `act_batch` or send `press_keys("pagedown")` / `press_keys("end")` when jumping straight to the footer.
 - **Keep normalized `reference_bounds` consistent**: Passing `hwnd=...` to `observe_desktop` or `act_batch` scopes `0..1000` normalized coordinates to that window's bounds; omitting `hwnd` scopes them to the full monitor (which lets `reobserve` follow focus onto modal dialogs). Always check `reference_bounds` in the response when mixing explicit coordinates across states.
 - **Verify scroll actually moved**: Compare visible items in `observe_desktop(include_screenshot=False, content_only=True)` before and after scrolling. If items didn't move:

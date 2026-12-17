@@ -274,13 +274,40 @@ def walk_uia_tree(
             children: list[Any] = []
             try:
                 child = walker.GetFirstChildElementBuildCache(el, cache_req)
-                while child is not None and len(children) < 250:
+                while bool(child) and len(children) < 250:
                     if time.perf_counter() > deadline:
                         break
                     children.append(child)
-                    child = walker.GetNextSiblingElementBuildCache(child, cache_req)
+                    try:
+                        child = walker.GetNextSiblingElementBuildCache(child, cache_req)
+                    except Exception:
+                        break
             except Exception:
                 pass
+
+            # Chromium virtualized React feeds (X.com, YouTube, Discord, etc.) can transiently invalidate
+            # ControlViewWalker iteration on <Document> during scroll mutations. Recover using an atomic
+            # FindAllBuildCache(TreeScope_Children) call (single COM snapshot, immune to mid-loop DOM churn).
+            if not children and control_type == "Document" and time.perf_counter() < deadline:
+                for attempt in range(2):
+                    if attempt == 1:
+                        time.sleep(0.12)
+                        if time.perf_counter() >= deadline:
+                            break
+                    try:
+                        arr = el.FindAllBuildCache(
+                            uia_mod.TreeScope_Children, uia.ControlViewCondition, cache_req
+                        )
+                        if bool(arr):
+                            cnt = min(int(arr.Length), 250)
+                            for ci in range(cnt):
+                                c_el = arr.GetElement(ci)
+                                if bool(c_el):
+                                    children.append(c_el)
+                    except Exception:
+                        pass
+                    if children:
+                        break
 
             for ch in reversed(children):
                 stack.append((ch, depth + 1, raw_id))

@@ -136,6 +136,23 @@ def detect_modal_dialog(fg_window: Any | None, elements: Sequence[UIElement] = (
     return False
 
 
+def detect_collapsed_document(app_family: str, elements: Sequence[UIElement]) -> str | None:
+    """Warn when a Chromium <Document> exists but exposes 0 child UIA nodes (e.g. virtualized SPA scroll)."""
+    if app_family != "chromium" or not elements:
+        return None
+    doc_ids = {e.element_id for e in elements if e.control_type == "Document"}
+    if not doc_ids:
+        return None
+    has_child = any(e.parent_id in doc_ids for e in elements)
+    if not has_child:
+        return (
+            "Chromium <Document> currently exposes 0 child UIA nodes (common during rapid virtualized "
+            "React/SPA scrolling). Use observe_desktop(include_screenshot=True, include_ocr=True) or "
+            "a fresh navigate to re-hydrate the accessibility subtree."
+        )
+    return None
+
+
 def extract_browser_tabs(raw_nodes: Sequence[RawUIANode]) -> list[dict[str, Any]]:
     """Extract lightweight top-bar browser TabItem titles (excluding in-page ARIA Document tabs).
 

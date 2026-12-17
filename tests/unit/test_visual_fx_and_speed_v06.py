@@ -121,12 +121,21 @@ def test_mouse_bezier_move_click_and_smooth_scroll_hooks() -> None:
 
     sent_batches: list[list[tuple[int, int, int, int]]] = []
     vscreen = Rect(left=0, top=0, right=1920, bottom=1080)
+    clock = [0.0]
+
+    def _fake_perf_counter() -> float:
+        return clock[0]
+
+    def _fake_sleep_until(deadline: float) -> None:
+        clock[0] = max(clock[0], deadline)
 
     with (
         patch.object(mouse_mod, "ensure_dpi_awareness"),
         patch.object(mouse_mod, "get_virtual_screen_rect", return_value=vscreen),
         patch.object(mc, "get_cursor_pos", return_value=Point(x=100, y=100)),
         patch.object(mouse_mod, "_send_mouse_inputs", side_effect=lambda evs: sent_batches.append(list(evs))),
+        patch.object(mouse_mod, "sleep_until", side_effect=_fake_sleep_until),
+        patch.object(mouse_mod.time, "perf_counter", side_effect=_fake_perf_counter),
         patch.object(time, "sleep"),
     ):
         mc.click(900, 500, button="left", smooth=True, duration_ms=140)

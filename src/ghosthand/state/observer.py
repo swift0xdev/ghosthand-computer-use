@@ -143,17 +143,25 @@ class DesktopObserver:
                 include_offscreen=self._cfg.uia.include_offscreen,
                 com_timeout_s=self._cfg.uia.com_call_timeout_s,
             )
-            # Chromium lazily initializes its UIA Document subtree right after navigation/new tab.
-            # If a real browser Window returned chrome nodes but 0 Document nodes, retry once after a brief settle.
-            is_chromium_missing_doc = (
-                app_adapter.family == "chromium"
-                and target_win is not None
-                and not target_win.is_minimized
-                and bool(target_title.strip())
-                and len(nodes) >= 2
-                and nodes[0].control_type == "Window"
-                and not any(n.control_type == "Document" for n in nodes)
-            )
+            # Chromium lazily initializes or transiently detaches its UIA <Document> subtree after
+            # navigation or virtualized React scroll. If a browser Window returned either 0 Document
+            # nodes OR only childless Document node(s), retry once after a brief settle.
+            def _chromium_doc_unhealthy(node_list: list) -> bool:
+                if (
+                    app_adapter.family != "chromium"
+                    or target_win is None
+                    or target_win.is_minimized
+                    or not target_title.strip()
+                    or len(node_list) < 2
+                    or node_list[0].control_type != "Window"
+                ):
+                    return False
+                doc_ids = {n.raw_id for n in node_list if n.control_type == "Document"}
+                if not doc_ids:
+                    return True
+                return not any(n.parent_raw_id in doc_ids for n in node_list)
+
+            is_chromium_missing_doc = _chromium_doc_unhealthy(nodes)
             if is_chromium_missing_doc:
                 time.sleep(0.30)
                 retry_nodes = walk_uia_tree(
@@ -166,7 +174,7 @@ class DesktopObserver:
                 )
                 if len(retry_nodes) >= len(nodes):
                     nodes = retry_nodes
-                is_chromium_missing_doc = not any(n.control_type == "Document" for n in nodes)
+                is_chromium_missing_doc = _chromium_doc_unhealthy(nodes)
 
             if effective_hwnd > 0 and ev_before >= 0 and not is_chromium_missing_doc:
                 self._uia_cache_key = cache_key

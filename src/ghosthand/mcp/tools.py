@@ -48,7 +48,7 @@ from ghosthand.types import (
 )
 from ghosthand.uia.adapters import detect_app_family
 from ghosthand.uia.patterns import execute_element_pattern, read_element_text_pattern
-from ghosthand.uia.pruner import detect_modal_dialog, detect_raw_media_stream
+from ghosthand.uia.pruner import detect_collapsed_document, detect_modal_dialog, detect_raw_media_stream
 from ghosthand.uia.search import find_matching_elements
 from ghosthand.vision import find_template_matches, render_zoom_crop
 from ghosthand.workflows import WorkflowEngine, WorkflowStep
@@ -445,9 +445,16 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                 header["browser_tabs"] = list(snap.browser_tabs)
             if detect_modal_dialog(snap.foreground_window, snap.elements):
                 header["is_modal_dialog"] = True
+            obs_warnings: list[str] = []
             if media_warn:
                 header["raw_media_stream_detected"] = True
-                header["warnings"] = [media_warn]
+                obs_warnings.append(media_warn)
+            collapsed_warn = detect_collapsed_document(snap.app_family, snap.elements)
+            if collapsed_warn:
+                header["document_subtree_collapsed"] = True
+                obs_warnings.append(collapsed_warn)
+            if obs_warnings:
+                header["warnings"] = obs_warnings
             if snap.delta_summary:
                 header["delta_summary"] = snap.delta_summary
             if snap.capture_warning:
@@ -2790,6 +2797,51 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                         if not rt.config.policy.dry_run:
                             time.sleep(ms / 1000.0)
                         executed.append({"index": idx, "op": "sleep", "ms": ms})
+                    elif op in ("wait_for_element", "wait_until_gone"):
+                        w_query = step.get("query")
+                        w_ctype = step.get("control_type")
+                        w_aid = step.get("automation_id")
+                        w_timeout_ms = max(100, min(15000, int(step.get("timeout_ms") or 4000)))
+                        w_poll_s = max(0.05, min(1.0, float(step.get("poll_interval_ms") or 160) / 1000.0))
+                        w_found = False
+                        w_elapsed = 0.0
+                        if not rt.config.policy.dry_run:
+                            wt0 = time.perf_counter()
+                            w_deadline = wt0 + (w_timeout_ms / 1000.0)
+                            while True:
+                                rt.killswitch.assert_clear()
+                                rt.observer.invalidate_uia_cache()
+                                poll_snap = rt.observer.observe(
+                                    hwnd=int(step["hwnd"]) if step.get("hwnd") else hwnd,
+                                    include_screenshot=False,
+                                    include_ocr=False,
+                                    content_only=reobserve_content_only,
+                                )
+                                hits = find_matching_elements(
+                                    poll_snap.elements,
+                                    query=str(w_query) if w_query is not None else None,
+                                    control_type=str(w_ctype) if w_ctype is not None else None,
+                                    automation_id=str(w_aid) if w_aid is not None else None,
+                                    limit=1,
+                                )
+                                matched = bool(hits)
+                                if (op == "wait_for_element" and matched) or (op == "wait_until_gone" and not matched):
+                                    w_found = True
+                                    break
+                                if time.perf_counter() >= w_deadline:
+                                    break
+                                time.sleep(w_poll_s)
+                            w_elapsed = round((time.perf_counter() - wt0) * 1000.0, 2)
+                        executed.append(
+                            {
+                                "index": idx,
+                                "op": op,
+                                "query": w_query,
+                                "control_type": w_ctype,
+                                "satisfied": w_found if not rt.config.policy.dry_run else True,
+                                "elapsed_ms": w_elapsed,
+                            }
+                        )
                     else:
                         raise GhostHandError(f"Unsupported act_batch op: '{op}'", code="invalid_step")
 
@@ -2835,10 +2887,17 @@ def register_tools(server: MCPServer, rt: GhostHandRuntime) -> list[str]:
                     diff_details["browser_tabs"] = list(after_snap.browser_tabs)
                 if detect_modal_dialog(after_snap.foreground_window, after_snap.elements):
                     diff_details["is_modal_dialog"] = True
+                batch_warnings: list[str] = []
                 batch_media_warn = detect_raw_media_stream(after_snap.foreground_window, after_snap)
                 if batch_media_warn:
                     diff_details["raw_media_stream_detected"] = True
-                    diff_details["warnings"] = [batch_media_warn]
+                    batch_warnings.append(batch_media_warn)
+                batch_collapsed = detect_collapsed_document(after_snap.app_family, after_snap.elements)
+                if batch_collapsed:
+                    diff_details["document_subtree_collapsed"] = True
+                    batch_warnings.append(batch_collapsed)
+                if batch_warnings:
+                    diff_details["warnings"] = batch_warnings
                 diff_details["ui_tree"] = after_snap.tree_text
             if before_snap is not None and after_snap is not None:
                 st_diff = diff_states(before_snap, after_snap)

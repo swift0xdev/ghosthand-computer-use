@@ -14,6 +14,8 @@ from ghosthand.mcp.server import build_mcp_server
 from ghosthand.types import Point, Rect, UIElement, UIStateSnapshot, WindowInfo
 from ghosthand.uia.adapters import detect_app_family
 from ghosthand.uia.patterns import _locate_element
+from ghosthand.uia.pruner import detect_collapsed_document
+from ghosthand.uia.walker import RawUIANode
 from ghosthand.workflows.engine import WorkflowEngine, WorkflowStep
 
 
@@ -235,3 +237,95 @@ def test_chaos_error_envelopes_return_clean_json_without_unhandled_exceptions() 
             parsed = json.loads(raw)
             assert parsed["ok"] is False
             assert "error" in parsed and "message" in parsed
+
+
+def test_chromium_childless_document_triggers_retry_and_collapsed_warning() -> None:
+    cfg = GhostHandConfig(profile="full")
+    _, rt = build_mcp_server(cfg, manage_background=False)
+    win = _win(proc="brave.exe", cls="Chrome_WidgetWin_1", title="X / Search - Brave")
+    ref = win.bounds
+
+    collapsed = [
+        RawUIANode(1, None, 0, win.title, "Window", "", "Chrome_WidgetWin_1", None, ref, True, False, False, (), 9001, (1,)),
+        RawUIANode(2, 1, 1, "Search - X", "Document", "", "", None, ref, True, False, False, (), 9001, (2,)),
+    ]
+    hydrated = collapsed + [
+        RawUIANode(3, 2, 2, "@OpenAI post", "Hyperlink", "", "", "https://x.com/OpenAI/status/1", Rect(left=100, top=200, right=600, bottom=240), True, False, False, ("Invoke",), 9001, (3,)),
+    ]
+    seq = iter([collapsed, hydrated])
+
+    with (
+        patch("ghosthand.state.observer.enumerate_monitors", return_value=[]),
+        patch("ghosthand.state.observer.enumerate_windows", return_value=[win]),
+        patch("ghosthand.state.observer.get_foreground_window_info", return_value=win),
+        patch("ghosthand.state.observer.get_window_info", return_value=win),
+        patch("ghosthand.state.observer.discover_cdp_targets", return_value=[]),
+        patch("ghosthand.state.observer.walk_uia_tree", side_effect=lambda **_kw: next(seq)) as mock_walk,
+        patch("ghosthand.state.observer.time.sleep") as mock_sleep,
+    ):
+        snap = rt.observer.observe(hwnd=win.hwnd, include_screenshot=False, content_only=True)
+        # Childless Document retried once and recovered the hydrated subtree!
+        assert mock_walk.call_count == 2
+        mock_sleep.assert_called_once_with(0.30)
+        assert any(e.name == "@OpenAI post" for e in snap.elements)
+        assert detect_collapsed_document("chromium", snap.elements) is None
+
+    # If a Document truly remains childless, detect_collapsed_document returns an actionable OCR/navigate warning
+    doc_only = (
+        UIElement(element_id="e1", som_id=None, name="X - Brave", control_type="Window", bounds=ref, center=Point(x=960, y=540)),
+        UIElement(element_id="e2", som_id=None, name="Search - X", control_type="Document", parent_id="e1", bounds=ref, center=Point(x=960, y=540)),
+    )
+    warn = detect_collapsed_document("chromium", doc_only)
+    assert warn is not None and "0 child UIA nodes" in warn
+
+
+def test_act_batch_wait_until_gone_and_wait_for_element_ops() -> None:
+    cfg = GhostHandConfig(profile="full")
+    mcp, rt = build_mcp_server(cfg, manage_background=False)
+    win = _win(proc="brave.exe", cls="Chrome_WidgetWin_1", title="X - Brave")
+    ref = win.bounds
+
+    loading_snap = UIStateSnapshot(
+        state_id="st_0001",
+        timestamp_ms=int(time.time() * 1000),
+        scope_hwnd=win.hwnd,
+        reference_bounds=ref,
+        foreground_window=win,
+        elements=(
+            UIElement(element_id="e1", som_id=None, name="Loading timeline", control_type="ProgressBar", bounds=Rect(left=400, top=300, right=600, bottom=320), center=Point(x=500, y=310)),
+        ),
+    )
+    ready_snap = UIStateSnapshot(
+        state_id="st_0002",
+        timestamp_ms=int(time.time() * 1000) + 100,
+        scope_hwnd=win.hwnd,
+        reference_bounds=ref,
+        foreground_window=win,
+        elements=(
+            UIElement(element_id="e2", som_id=1, name="@OpenAI", control_type="Hyperlink", bounds=Rect(left=400, top=300, right=600, bottom=340), center=Point(x=500, y=320)),
+        ),
+    )
+    snaps = iter([loading_snap, ready_snap, ready_snap, ready_snap])
+    batch_tool = mcp._tool_manager._tools["act_batch"]
+
+    with (
+        patch("ghosthand.mcp.tools.get_foreground_window_info", return_value=win),
+        patch.object(rt.observer, "observe", side_effect=lambda **_kw: next(snaps, ready_snap)),
+        patch.object(rt.visual_fx, "begin_activity", return_value=False),
+        patch.object(rt.visual_fx, "end_activity"),
+        patch("ghosthand.mcp.tools.time.sleep"),
+    ):
+        res = json.loads(
+            batch_tool.fn(
+                steps=[
+                    {"op": "wait_until_gone", "query": "Loading timeline", "timeout_ms": 2000},
+                    {"op": "wait_for_element", "query": "@OpenAI", "timeout_ms": 2000},
+                ],
+                reobserve=True,
+            )
+        )
+        assert res["ok"] is True
+        exec_steps = res["details"]["executed_steps"]
+        assert exec_steps[0]["op"] == "wait_until_gone" and exec_steps[0]["satisfied"] is True
+        assert exec_steps[1]["op"] == "wait_for_element" and exec_steps[1]["satisfied"] is True
+
